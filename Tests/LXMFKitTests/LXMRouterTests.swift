@@ -3,6 +3,7 @@
 
 import Testing
 import Foundation
+import CryptoKit
 @testable import ReticulumKit
 @testable import LXMFKit
 
@@ -338,11 +339,14 @@ struct LXMRouterTests {
             method: .opportunistic
         )
 
-        // Encrypt and package as opportunistic single packet
+        // Encrypt and package as opportunistic single packet (Python-RNS-compatible:
+        // strip the leading 16-byte destination hash from the packed LXMF wire
+        // before encryption — it's already in the Reticulum packet header).
         let packed = message.pack()
+        let bodyPlaintext = Data(packed.dropFirst(16))
         let encrypted = try senderIdentity.encrypt(
-            plaintext: packed,
-            for: receiverIdentity.agreementPublicKey
+            plaintext: bodyPlaintext,
+            for: receiverIdentity
         )
 
         let dataPacket = Packet(
@@ -365,6 +369,64 @@ struct LXMRouterTests {
         if let delivered = await messageCollector.first {
             #expect(String(data: delivered.content, encoding: .utf8) == "Opp msg")
         }
+    }
+
+    @Test("Opportunistic encrypt produces RNS-compatible wire format (32-byte ephemeral prefix + Token)")
+    func opportunisticWireFormat() throws {
+        let alice = Identity()
+        let bob = Identity()
+        let plaintext = Data("hello".utf8)
+
+        let encrypted = try alice.encrypt(plaintext: plaintext, for: bob)
+
+        // Wire format: [ephemeral_pub:32] + [iv:16] + [ciphertext:>=16] + [hmac:32]
+        // Minimum size for "hello" (5 bytes -> 16 bytes after PKCS7 pad) = 32+16+16+32 = 96
+        #expect(encrypted.count == 96, "Wire-format size for 5-byte plaintext should be 96 bytes")
+
+        // First 32 bytes must be a valid X25519 public key (CryptoKit will fail
+        // construction otherwise — also asserts they are NOT obviously zeros).
+        let ephemeralPubBytes = Data(encrypted.prefix(32))
+        let ephemeralPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephemeralPubBytes)
+        #expect(ephemeralPub.rawRepresentation.count == 32)
+
+        // Bob can decrypt back to the original plaintext using ONLY his own key.
+        let decrypted = try bob.decrypt(ciphertext: encrypted)
+        #expect(decrypted == plaintext)
+    }
+
+    @Test("Opportunistic decrypt reproducible with manually-constructed Python-RNS wire bytes")
+    func opportunisticDecryptManualWire() throws {
+        // Build the wire bytes the way Python RNS does, then verify Swift decrypts.
+        let bob = Identity()
+        let plaintext = Data("manual wire test".utf8)
+
+        // Step 1: ephemeral X25519 keypair.
+        let ephemeralPriv = Curve25519.KeyAgreement.PrivateKey()
+        let ephemeralPubBytes = Data(ephemeralPriv.publicKey.rawRepresentation)
+        #expect(ephemeralPubBytes.count == 32)
+
+        // Step 2: ECDH with bob's static pubkey.
+        let shared = try ephemeralPriv.sharedSecretFromKeyAgreement(with: bob.agreementPublicKey)
+
+        // Step 3: HKDF with salt = bob.hash.data, len 64.
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: shared.withUnsafeBytes { Data($0) }),
+            salt: bob.hash.data,
+            info: Data(),
+            outputByteCount: 64
+        )
+        let derivedBytes = derived.withUnsafeBytes { Data($0) }
+
+        // Step 4: Token.encrypt with derived key.
+        let token = try Token(key: derivedBytes)
+        let tokenBytes = try token.encrypt(plaintext)
+
+        // Step 5: wire = ephemeral_pub_bytes + token_bytes.
+        let wire = ephemeralPubBytes + tokenBytes
+
+        // Bob decrypts with the production API and should match.
+        let decrypted = try bob.decrypt(ciphertext: wire)
+        #expect(decrypted == plaintext)
     }
 
     @Test("Duplicate messages are deduplicated by messageId")
@@ -413,11 +475,12 @@ struct LXMRouterTests {
             method: .opportunistic
         )
 
-        // Encrypt and create packet
+        // Encrypt and create packet (Python-RNS format: strip leading dst hash before encryption)
         let packed = message.pack()
+        let bodyPlaintext = Data(packed.dropFirst(16))
         let encrypted = try senderIdentity.encrypt(
-            plaintext: packed,
-            for: receiverIdentity.agreementPublicKey
+            plaintext: bodyPlaintext,
+            for: receiverIdentity
         )
 
         let dataPacket = Packet(
@@ -491,18 +554,18 @@ struct LXMRouterTests {
         )
         try await router.sendOpportunistic(&message)
 
-        // Verify message is in pending receipts
+        // sendOpportunistic now adds to pendingReceipts and sentPacketHashes
         let pendingCount = await router.pendingReceiptCount
-        // Note: opportunistic doesn't add to pendingReceipts by default
-        // Only direct delivery adds to pendingReceipts. This tests the processDeliveryProof path.
-        // We'll directly add a pending receipt for testing
-        await router.addPendingReceipt(message)
+        #expect(pendingCount == 1, "Should have 1 pending receipt after sendOpportunistic")
 
-        let pendingAfterAdd = await router.pendingReceiptCount
-        #expect(pendingAfterAdd == 1, "Should have 1 pending receipt")
+        // Simulate a proof packet from the receiver:
+        // The receiver signs the packet hash (truncated SHA-256 of the hashable part).
+        // We need to reconstruct what the sent packet's hash was.
+        // Use addSentPacketHash to inject a known hash for testing.
+        let fakePacketHash = Data(SHA256.hash(data: Data("test-packet-hash".utf8))).prefix(16)
+        await router.addSentPacketHash(Data(fakePacketHash), for: message.messageId)
 
-        // Simulate a proof packet from the receiver
-        let proofSignature = try receiverIdentity.sign(receiverDest.hash.data)
+        let proofSignature = try receiverIdentity.sign(Data(fakePacketHash))
         let proofPacket = Packet(
             header: PacketHeader(
                 headerType: .type1,
@@ -510,7 +573,7 @@ struct LXMRouterTests {
                 destinationType: .single,
                 packetType: .proof
             ),
-            destinationHash: receiverDest.hash,
+            destinationHash: senderDest.hash,  // Proof addressed to sender (us)
             context: .none,
             data: proofSignature
         )

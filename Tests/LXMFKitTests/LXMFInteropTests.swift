@@ -9,7 +9,6 @@ import Testing
 import Foundation
 import CryptoKit
 import ReticulumKit
-import MessagePack
 @testable import LXMFKit
 
 /// Cross-implementation tests validating LXMF wire-format compatibility between
@@ -110,9 +109,14 @@ struct LXMFInteropTests {
         #expect(message.timestamp == vec.timestamp)
         #expect(toHex(message.title) == vec.title_hex)
         #expect(toHex(message.content) == vec.content_hex)
-        // Field key 6 (FIELD_IMAGE) with value "fake_image_data"
+        // Field key 6 (FIELD_IMAGE) with value "fake_image_data".
+        // `LXMessage.fields` stores raw msgpack-encoded value bytes per key, so the
+        // expected wire form is `bin8(N) + payload_bytes`. The fixture stores just
+        // the inner bytes, matching Python's `bytes` view of the field.
         #expect(message.fields[6] != nil)
-        #expect(toHex(message.fields[6]!) == vec.fields["6"]!)
+        let innerBytes = hexToData(vec.fields["6"]!)
+        let expectedFieldBytes = LXMFMsgpack.bin(innerBytes)
+        #expect(message.fields[6] == expectedFieldBytes)
     }
 
     @Test("Unpack empty content message from Python wire bytes")
@@ -218,17 +222,19 @@ struct LXMFInteropTests {
             #expect(toHex(message.packedPayload) == vec.packed_payload_hex,
                     "Preserved payload mismatch for vector: \(vec.name)")
 
-            // Re-encode in Swift and verify it decodes to the same values.
-            // NOTE: Swift msgpack may encode float64 as float32 when lossless (valid msgpack),
-            // so byte-identical re-encoding is not guaranteed. What matters is semantic equivalence.
-            let reEncoded = try encodeLXMFPayload(
+            // Re-encode in Swift and verify it round-trips to the same values.
+            // The manual encoder always emits float64 timestamp + bin title/content,
+            // so byte-identical re-encoding is achievable when the source vector
+            // also used these forms. We assert decoded equivalence rather than
+            // byte-equality to remain robust to msgpack variant choices.
+            let reEncoded = encodePayload(
                 timestamp: vec.timestamp,
                 title: hexToData(vec.title_hex),
                 content: hexToData(vec.content_hex),
-                fields: parseFields(vec.fields)
+                fields: parseFields(vec.fields),
+                stamp: nil
             )
-            let decoder = MessagePackDecoder()
-            let reDecoded = try decoder.decode(LXMFPayload.self, from: reEncoded)
+            let reDecoded = try decodePayload(reEncoded)
             #expect(reDecoded.timestamp == vec.timestamp,
                     "Re-encoded timestamp mismatch for vector: \(vec.name)")
             #expect(toHex(reDecoded.title) == vec.title_hex,
@@ -276,29 +282,14 @@ struct LXMFInteropTests {
 
     // MARK: - Encoding Helpers
 
-    /// Re-encode an LXMF payload using LXMFPayload (internal type) for comparison.
-    private func encodeLXMFPayload(
-        timestamp: TimeInterval,
-        title: Data,
-        content: Data,
-        fields: [Int: Data]
-    ) throws -> Data {
-        let payload = LXMFPayload(
-            timestamp: timestamp,
-            title: title,
-            content: content,
-            fields: fields
-        )
-        let encoder = MessagePackEncoder()
-        return try encoder.encode(payload)
-    }
-
-    /// Parse fixture fields from [String: String] (hex) to [Int: Data]
+    /// Parse fixture fields from `[String: String]` (hex of the inner binary value)
+    /// into `[Int: Data]` of raw msgpack-encoded bytes (`bin` wrapped) suitable for
+    /// the new `encodePayload`.
     private func parseFields(_ fields: [String: String]) -> [Int: Data] {
         var result: [Int: Data] = [:]
         for (key, value) in fields {
             if let intKey = Int(key) {
-                result[intKey] = hexToData(value)
+                result[intKey] = LXMFMsgpack.bin(hexToData(value))
             }
         }
         return result

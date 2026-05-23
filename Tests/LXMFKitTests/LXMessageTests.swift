@@ -96,7 +96,8 @@ import CryptoKit
     let receiver = Identity()
     let title = "Round trip title"
     let content = "Round trip content"
-    let fields: [Int: Data] = [1: Data("attachment".utf8)]
+    // Field values must be raw msgpack-encoded bytes; wrap binary payloads.
+    let fields: [Int: Data] = [1: LXMFMsgpack.bin(Data("attachment".utf8))]
 
     let original = try LXMessage.compose(
         destination: receiver.hash,
@@ -295,9 +296,13 @@ import CryptoKit
     let sender = Identity()
     let receiver = Identity()
 
+    // Field values are stored as raw msgpack-encoded bytes; wrap binary payloads
+    // via LXMFMsgpack.bin(...) before composing.
+    let fileBin = LXMFMsgpack.bin(Data("file_data".utf8))
+    let telemetryBin = LXMFMsgpack.bin(Data("telemetry_data".utf8))
     let fields: [Int: Data] = [
-        Int(LXFieldType.fileAttachments.rawValue): Data("file_data".utf8),
-        Int(LXFieldType.telemetry.rawValue): Data("telemetry_data".utf8),
+        Int(LXFieldType.fileAttachments.rawValue): fileBin,
+        Int(LXFieldType.telemetry.rawValue): telemetryBin,
     ]
 
     let message = try LXMessage.compose(
@@ -310,13 +315,13 @@ import CryptoKit
         method: .direct
     )
 
-    // Round-trip should preserve integer keys
+    // Round-trip should preserve integer keys and value bytes byte-for-byte
     let packed = message.pack()
     let unpacked = try LXMessage.unpack(from: packed)
 
     #expect(unpacked.fields.count == 2)
-    #expect(unpacked.fields[Int(LXFieldType.fileAttachments.rawValue)] == Data("file_data".utf8))
-    #expect(unpacked.fields[Int(LXFieldType.telemetry.rawValue)] == Data("telemetry_data".utf8))
+    #expect(unpacked.fields[Int(LXFieldType.fileAttachments.rawValue)] == fileBin)
+    #expect(unpacked.fields[Int(LXFieldType.telemetry.rawValue)] == telemetryBin)
 }
 
 // MARK: - Round-trip Tests
@@ -331,7 +336,7 @@ import CryptoKit
         sourceIdentity: sender,
         title: "Round trip",
         content: "This is a test message for round-trip verification",
-        fields: [1: Data("value".utf8)],
+        fields: [1: LXMFMsgpack.bin(Data("value".utf8))],
         method: .opportunistic
     )
 

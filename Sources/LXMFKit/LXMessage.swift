@@ -2,15 +2,21 @@
 // LXMessage.swift -- LXMF message composition, packing, unpacking, signing, verification
 //
 // Wire format: dest(16) + source(16) + signature(64) + msgpack([timestamp, title, content, fields])
+// or with stamp:                                       msgpack([timestamp, title, content, fields, stamp])
 // Message ID: SHA-256(dest + source + msgpack(payload)) -- full 32 bytes
 // Signed data: hashed_part + SHA-256(hashed_part) where hashed_part = dest + source + msgpack(payload)
+//
+// Field encoding: `fields` is a msgpack map with integer keys. Field VALUES are
+// heterogeneous (bin, str, int, array, map) per the LXMF spec, so we slice each
+// field value out of the wire bytes verbatim and store it as raw msgpack-encoded
+// bytes in `LXMessage.fields[Int: Data]`. Use `LXMFFieldParser` for typed access
+// and `LXMFMsgpack` helpers for composing field values.
 //
 // Source: https://github.com/markqvist/LXMF/blob/master/LXMF/LXMessage.py
 
 import Foundation
 import CryptoKit
 import ReticulumKit
-import MessagePack
 
 // MARK: - Error Type
 
@@ -43,7 +49,13 @@ public struct LXMessage: Sendable {
     /// Content encoded as UTF-8 bytes (msgpack binary, NOT string)
     public let content: Data
 
-    /// Integer-keyed fields dictionary
+    /// Integer-keyed fields dictionary.
+    ///
+    /// **Each value is the raw msgpack-encoded bytes** of that field's value
+    /// (e.g., for a bin field the bytes start with `0xC4/0xC5/0xC6` + length;
+    /// for a fixstr they start with `0xA0-0xBF`; for a fixarray with `0x90-0x9F`).
+    /// Use `LXMFFieldParser` to decode known field structures, or
+    /// `LXMFMsgpack.bin(_:)`/`.str(_:)`/etc. when composing.
     public let fields: [Int: Data]
 
     /// Ed25519 signature (64 bytes)
@@ -54,6 +66,12 @@ public struct LXMessage: Sendable {
 
     /// Original msgpack-encoded payload bytes (preserved for exact signature verification)
     public let packedPayload: Data
+
+    /// Optional msgpack-encoded stamp bytes (5th element of the payload array, if present).
+    ///
+    /// LXMF v1+ supports an optional proof-of-work stamp appended to the payload
+    /// array. We capture the raw bytes for forward-compat without validating yet.
+    public let stamp: Data?
 
     /// Delivery state (mutable for lifecycle tracking)
     public var state: LXMessageState
@@ -91,14 +109,15 @@ public struct LXMessage: Sendable {
         let contentData = Data(content.utf8)
 
         // Step 1: Encode payload as msgpack array [timestamp, title, content, fields]
-        let payload = LXMFPayload(
+        // using the manual writer in LXMFMsgpack so heterogeneous field values
+        // pass through verbatim.
+        let packedPayload = encodePayload(
             timestamp: ts,
             title: titleData,
             content: contentData,
-            fields: fields
+            fields: fields,
+            stamp: nil
         )
-        let encoder = MessagePackEncoder()
-        let packedPayload = try encoder.encode(payload)
 
         // Step 2: Compute message ID (full 32-byte SHA-256)
         let hashedPart = destination.data + source.data + packedPayload
@@ -123,6 +142,7 @@ public struct LXMessage: Sendable {
             signature: signature,
             messageId: messageId,
             packedPayload: packedPayload,
+            stamp: nil,
             state: .new,
             method: method
         )
@@ -161,11 +181,13 @@ public struct LXMessage: Sendable {
         let dest = try TruncatedHash(destData)
         let src = try TruncatedHash(srcData)
 
-        // Decode msgpack payload
-        let decoder = MessagePackDecoder()
-        let payload: LXMFPayload
+        // Decode msgpack payload manually -- field values are heterogeneous
+        // (bin/str/int/array/map) and must survive verbatim for forwarding.
+        let payload: DecodedPayload
         do {
-            payload = try decoder.decode(LXMFPayload.self, from: packedPayload)
+            payload = try decodePayload(packedPayload)
+        } catch let error as LXMFError {
+            throw error
         } catch {
             throw LXMFError.invalidPayload("Failed to decode msgpack payload: \(error)")
         }
@@ -184,6 +206,7 @@ public struct LXMessage: Sendable {
             signature: sig,
             messageId: messageId,
             packedPayload: packedPayload,
+            stamp: payload.stamp,
             state: .new,
             method: .direct // Unknown until delivery context is established
         )
@@ -340,38 +363,122 @@ public struct LXMessage: Sendable {
     }
 }
 
-// MARK: - Payload Codable Wrapper
+// MARK: - Manual Payload Codec
 
-/// Internal wrapper that encodes/decodes the LXMF payload as a msgpack array.
-/// The payload is a 4-element array: [timestamp(Double), title(Data), content(Data), fields([Int:Data])]
-///
-/// Uses an unkeyed container to produce a msgpack array (NOT a map with string keys).
-internal struct LXMFPayload: Sendable, Codable {
+/// Decoded form of the msgpack payload array.
+internal struct DecodedPayload: Sendable {
     let timestamp: TimeInterval
     let title: Data
     let content: Data
     let fields: [Int: Data]
+    let stamp: Data?
+}
 
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.unkeyedContainer()
-        try container.encode(timestamp)     // Double -> msgpack float64
-        try container.encode(title)         // Data -> msgpack binary
-        try container.encode(content)       // Data -> msgpack binary
-        try container.encode(fields)        // [Int: Data] -> msgpack map with int keys
+/// Decode the LXMF payload msgpack array.
+///
+/// Layout: `[timestamp(float), title(bin|str), content(bin|str), fields(map<int, *>), stamp(bin)?]`.
+/// Field values are kept as raw msgpack-encoded bytes so heterogeneous types survive.
+internal func decodePayload(_ data: Data) throws -> DecodedPayload {
+    let bytes = Array(data)
+
+    guard let (arrayCount, afterArray) = LXMFMsgpack.readArrayHeader(bytes: bytes, offset: 0) else {
+        throw LXMFError.invalidPayload("Expected msgpack array at payload start")
+    }
+    guard arrayCount == 4 || arrayCount == 5 else {
+        throw LXMFError.invalidPayload("Expected 4 or 5 element payload array, got \(arrayCount)")
     }
 
-    init(timestamp: TimeInterval, title: Data, content: Data, fields: [Int: Data]) {
-        self.timestamp = timestamp
-        self.title = title
-        self.content = content
-        self.fields = fields
+    var pos = afterArray
+
+    // [0] timestamp - accept float64 (canonical), float32, or unsigned int
+    let timestamp: TimeInterval
+    if let (v, next) = LXMFMsgpack.readFloat64(bytes: bytes, offset: pos) {
+        timestamp = v; pos = next
+    } else if pos < bytes.count, bytes[pos] == 0xCA, pos + 5 <= bytes.count {
+        var bits: UInt32 = 0
+        for i in 0..<4 { bits = (bits << 8) | UInt32(bytes[pos + 1 + i]) }
+        timestamp = TimeInterval(Float(bitPattern: bits))
+        pos += 5
+    } else if let (v, next) = LXMFMsgpack.readUnsignedInt(bytes: bytes, offset: pos) {
+        timestamp = TimeInterval(v); pos = next
+    } else {
+        throw LXMFError.invalidPayload("Expected float or int timestamp at payload[0]")
     }
 
-    init(from decoder: Decoder) throws {
-        var container = try decoder.unkeyedContainer()
-        self.timestamp = try container.decode(TimeInterval.self)
-        self.title = try container.decode(Data.self)
-        self.content = try container.decode(Data.self)
-        self.fields = try container.decode([Int: Data].self)
+    // [1] title - accept bin or str
+    guard let (titleData, afterTitle) = LXMFMsgpack.readBinOrStr(bytes: bytes, offset: pos) else {
+        throw LXMFError.invalidPayload("Expected bin/str title at payload[1]")
     }
+    pos = afterTitle
+
+    // [2] content - accept bin or str
+    guard let (contentData, afterContent) = LXMFMsgpack.readBinOrStr(bytes: bytes, offset: pos) else {
+        throw LXMFError.invalidPayload("Expected bin/str content at payload[2]")
+    }
+    pos = afterContent
+
+    // [3] fields - map<unsigned int, raw msgpack bytes>
+    guard let (fieldCount, afterFieldsHeader) = LXMFMsgpack.readMapHeader(bytes: bytes, offset: pos) else {
+        throw LXMFError.invalidPayload("Expected map at payload[3] (fields)")
+    }
+    pos = afterFieldsHeader
+
+    var fields: [Int: Data] = [:]
+    fields.reserveCapacity(fieldCount)
+    for _ in 0..<fieldCount {
+        guard let (key, afterKey) = LXMFMsgpack.readUnsignedInt(bytes: bytes, offset: pos) else {
+            throw LXMFError.invalidPayload("Expected unsigned int key in fields map")
+        }
+        pos = afterKey
+        guard let valueRange = LXMFMsgpack.valueSpan(bytes: bytes, offset: pos) else {
+            throw LXMFError.invalidPayload("Truncated value for field key \(key)")
+        }
+        fields[Int(key)] = Data(bytes[valueRange])
+        pos = valueRange.upperBound
+    }
+
+    // [4] optional stamp - bin
+    var stamp: Data?
+    if arrayCount == 5 {
+        guard let (stampData, afterStamp) = LXMFMsgpack.readBinOrStr(bytes: bytes, offset: pos) else {
+            throw LXMFError.invalidPayload("Expected bin stamp at payload[4]")
+        }
+        stamp = stampData
+        pos = afterStamp
+    }
+
+    _ = pos // Trailing bytes after the array are tolerated (some msgpack writers add padding).
+    return DecodedPayload(
+        timestamp: timestamp,
+        title: titleData,
+        content: contentData,
+        fields: fields,
+        stamp: stamp
+    )
+}
+
+/// Encode the LXMF payload as a msgpack array. Field values must already be
+/// raw msgpack-encoded bytes; they are appended verbatim.
+internal func encodePayload(
+    timestamp: TimeInterval,
+    title: Data,
+    content: Data,
+    fields: [Int: Data],
+    stamp: Data?
+) -> Data {
+    var out = Data()
+    let arrayCount = stamp == nil ? 4 : 5
+    out.append(LXMFMsgpack.arrayHeader(count: arrayCount))
+    out.append(LXMFMsgpack.float64(timestamp))
+    out.append(LXMFMsgpack.bin(title))
+    out.append(LXMFMsgpack.bin(content))
+    out.append(LXMFMsgpack.mapHeader(count: fields.count))
+    // Sort keys for deterministic re-encoding (helpful for tests; wire-equivalent
+    // either way since msgpack maps are unordered).
+    for key in fields.keys.sorted() {
+        out.append(LXMFMsgpack.uint(UInt64(key)))
+        out.append(fields[key]!)
+    }
+    if let stamp { out.append(LXMFMsgpack.bin(stamp)) }
+    return out
 }

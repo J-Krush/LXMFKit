@@ -22,13 +22,33 @@ import Testing
 }
 
 @Test func testFieldTypeRawValues() {
-    #expect(LXFieldType.fileAttachments.rawValue == 0x01)
+    #expect(LXFieldType.embeddedLxms.rawValue == 0x01)
     #expect(LXFieldType.telemetry.rawValue == 0x02)
-    #expect(LXFieldType.commands.rawValue == 0x04)
-    #expect(LXFieldType.results.rawValue == 0x05)
+    #expect(LXFieldType.telemetryStream.rawValue == 0x03)
+    #expect(LXFieldType.iconAppearance.rawValue == 0x04)
+    #expect(LXFieldType.fileAttachments.rawValue == 0x05)
     #expect(LXFieldType.image.rawValue == 0x06)
     #expect(LXFieldType.audio.rawValue == 0x07)
-    #expect(LXFieldType.icons.rawValue == 0x08)
+    #expect(LXFieldType.thread.rawValue == 0x08)
+    #expect(LXFieldType.commands.rawValue == 0x09)
+    #expect(LXFieldType.results.rawValue == 0x0A)
+    #expect(LXFieldType.group.rawValue == 0x0B)
+    #expect(LXFieldType.ticket.rawValue == 0x0C)
+    #expect(LXFieldType.event.rawValue == 0x0D)
+    #expect(LXFieldType.rnrRefs.rawValue == 0x0E)
+    #expect(LXFieldType.renderer.rawValue == 0x0F)
+    #expect(LXFieldType.customType.rawValue == 0xFB)
+    #expect(LXFieldType.customData.rawValue == 0xFC)
+    #expect(LXFieldType.customMeta.rawValue == 0xFD)
+    #expect(LXFieldType.nonSpecific.rawValue == 0xFE)
+    #expect(LXFieldType.debug.rawValue == 0xFF)
+}
+
+@Test func testRendererModeRawValues() {
+    #expect(LXMFRendererMode.plain.rawValue == 0x00)
+    #expect(LXMFRendererMode.micron.rawValue == 0x01)
+    #expect(LXMFRendererMode.markdown.rawValue == 0x02)
+    #expect(LXMFRendererMode.bbcode.rawValue == 0x03)
 }
 
 @Test func testDeliveryMethodRawValues() {

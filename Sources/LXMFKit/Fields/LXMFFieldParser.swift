@@ -111,6 +111,90 @@ public enum LXMFFieldParser {
         return attachments
     }
 
+    // MARK: - Icon Appearance Parsing
+
+    /// Parse an LXMF FIELD_ICON_APPEARANCE value from raw msgpack bytes.
+    ///
+    /// Sideband encodes the field as a 3-element fixarray
+    /// `[icon_name_string, fg_color_bin(3), bg_color_bin(3)]`. Returns nil on
+    /// any structural mismatch (wrong arity, missing color bytes, etc.).
+    ///
+    /// - Parameter data: Raw msgpack bytes from `LXMessage.fields[LXFieldType.iconAppearance.rawValue]`.
+    /// - Returns: Parsed icon appearance, or nil if the data is malformed.
+    public static func parseIconAppearance(from data: Data) -> LXMFIconAppearance? {
+        let bytes = Array(data)
+        var offset = 0
+        guard let arrayLen = readArrayLength(bytes: bytes, offset: &offset), arrayLen == 3 else {
+            return nil
+        }
+        guard let (name, afterName) = readString(bytes: bytes, offset: offset) else { return nil }
+        offset = afterName
+        guard let (fg, afterFg) = readBin(bytes: bytes, offset: offset) else { return nil }
+        offset = afterFg
+        guard let (bg, _) = readBin(bytes: bytes, offset: offset) else { return nil }
+        return LXMFIconAppearance(name: name, fgColor: fg, bgColor: bg)
+    }
+
+    // MARK: - Thread Parsing
+
+    /// Parse an LXMF FIELD_THREAD value (a msgpack string identifier).
+    ///
+    /// - Parameter data: Raw msgpack bytes from `LXMessage.fields[LXFieldType.thread.rawValue]`.
+    /// - Returns: The thread identifier, or nil if the data is not a msgpack string.
+    public static func parseThread(from data: Data) -> String? {
+        let bytes = Array(data)
+        return readString(bytes: bytes, offset: 0)?.0
+    }
+
+    // MARK: - Renderer Parsing
+
+    /// Parse an LXMF FIELD_RENDERER value (a single positive fixint).
+    ///
+    /// - Parameter data: Raw msgpack bytes from `LXMessage.fields[LXFieldType.renderer.rawValue]`.
+    /// - Returns: The renderer mode, or nil if the data is not a recognised mode.
+    public static func parseRenderer(from data: Data) -> LXMFRendererMode? {
+        let bytes = Array(data)
+        guard let (raw, _) = LXMFMsgpack.readUnsignedInt(bytes: bytes, offset: 0),
+              raw <= UInt8.max else { return nil }
+        return LXMFRendererMode(rawValue: UInt8(raw))
+    }
+
+    // MARK: - Group / Ticket Parsing
+
+    /// Parse an LXMF FIELD_GROUP value (16-byte msgpack `bin`).
+    public static func parseGroup(from data: Data) -> Data? {
+        let bytes = Array(data)
+        guard let (value, _) = readBin(bytes: bytes, offset: 0), value.count == 16 else {
+            return nil
+        }
+        return value
+    }
+
+    /// Parse an LXMF FIELD_TICKET value (32-byte msgpack `bin`).
+    public static func parseTicket(from data: Data) -> Data? {
+        let bytes = Array(data)
+        guard let (value, _) = readBin(bytes: bytes, offset: 0), value.count == 32 else {
+            return nil
+        }
+        return value
+    }
+
+    // MARK: - Audio Parsing
+
+    /// Parse an LXMF FIELD_AUDIO value (2-element msgpack array `[codec_mode, audio_bin]`).
+    public static func parseAudio(from data: Data) -> LXMFAudioField? {
+        let bytes = Array(data)
+        var offset = 0
+        guard let arrayLen = readArrayLength(bytes: bytes, offset: &offset), arrayLen == 2 else {
+            return nil
+        }
+        guard let (mode, afterMode) = LXMFMsgpack.readUnsignedInt(bytes: bytes, offset: offset),
+              mode <= UInt8.max else { return nil }
+        offset = afterMode
+        guard let (audio, _) = readBin(bytes: bytes, offset: offset) else { return nil }
+        return LXMFAudioField(codecMode: UInt8(mode), audioData: audio)
+    }
+
     // MARK: - Private Helpers
 
     /// Read a msgpack string value (fixstr or str8) at the given offset.
