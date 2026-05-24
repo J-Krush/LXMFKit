@@ -9,6 +9,10 @@ A pure-Swift implementation of [LXMF](https://github.com/markqvist/LXMF) — the
 
 LXMFKit gives Apple-platform apps a native, encrypted, store-and-forward messaging layer that works over any Reticulum transport — LoRa, packet radio, WiFi, or TCP/IP. It is wire-compatible with the reference [Python LXMF](https://github.com/markqvist/LXMF), so messages you send interoperate with [Sideband](https://github.com/markqvist/Sideband), [MeshChat](https://github.com/liamcottle/reticulum-meshchat), [NomadNet](https://github.com/markqvist/NomadNet), and other LXMF clients.
 
+> **Independent project.** LXMFKit is an independent, clean-room Swift implementation of the LXMF protocol. LXMF, Reticulum, and their reference Python implementations are created by [Mark Qvist](https://github.com/markqvist). LXMFKit is not affiliated with or endorsed by the LXMF or Reticulum projects.
+>
+> **Built with AI assistance.** LXMFKit is written and maintained by a Swift developer, with AI assistance used as part of the development workflow. The code is human-reviewed and backed by a test suite verified against the reference implementation.
+
 > **Status: alpha (`v0.1.0`).** The public API may change before `1.0`. It is wire-tested against Python LXMF, but treat it as pre-release and pin to an exact version.
 
 ## What is LXMF?
@@ -143,6 +147,4 @@ Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before
 
 ## License
 
-LXMFKit is released under the [MIT License](LICENSE).
-
-This is an independent, clean-room Swift implementation of the LXMF protocol. LXMF and the reference Python implementation are created by [Mark Qvist](https://github.com/markqvist) and are likewise MIT-licensed. LXMFKit is not affiliated with or endorsed by the LXMF or Reticulum projects.
+LXMFKit is released under the [MIT License](LICENSE). LXMF and its reference Python implementation, created by [Mark Qvist](https://github.com/markqvist), are likewise MIT-licensed.
