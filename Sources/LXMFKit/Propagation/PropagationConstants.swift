@@ -32,8 +32,22 @@ public enum PropagationConstants: Sendable {
     /// Maximum message size accepted by propagation nodes (256 KB)
     public static let propagationLimit = 256 * 1024
 
-    /// Maximum total delivery size (1000 KB)
+    /// Maximum total delivery size (1000 KB) — Python default before PN override.
     public static let deliveryLimit = 1000 * 1024
+
+    /// Python LXMF common default `delivery_per_transfer_limit` (10 MB, counted as kilobytes × 1000).
+    public static let defaultDeliveryPerTransferKB = 10_000
+
+    /// LXMPeer mailbox request path (Python `LXMPeer.MESSAGE_GET_PATH`).
+    public static let messageGetPath = "/get"
+
+    /// Propagation peer error codes (Python `LXMPeer`).
+    public static let errorNoIdentity: UInt8 = 0xF0
+    public static let errorNoAccess: UInt8 = 0xF1
+    public static let errorInvalidStamp: UInt8 = 0xF2
+
+    /// Sync all messages (`PR_ALL_MESSAGES`).
+    public static let syncAllMessages = Int.max
 
     /// Maximum number of tracked peers
     public static let maxPeers = 128
