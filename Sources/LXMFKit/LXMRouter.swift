@@ -793,10 +793,12 @@ public actor LXMRouter {
     /// Trigger a propagation sync with the configured propagation node.
     ///
     /// - Throws: If no propagation node is configured or sync fails.
-    public func syncPropagation() async throws {
+    /// Trigger a propagation sync (`/get` list → want/have) with the configured PN.
+    public func syncPropagation(maxMessages: Int = PropagationConstants.syncAllMessages) async throws {
         guard let client = propagationClient else {
             throw LXMFError.invalidPayload("No propagation node configured")
         }
+        _ = maxMessages // retained for API parity with Python callers
         try await client.sync()
     }
 

@@ -8,7 +8,6 @@
 
 import Foundation
 import Logging
-import MessagePack
 import ReticulumKit
 
 /// Client actor for syncing messages from an LXMF propagation node.
@@ -108,69 +107,59 @@ public actor PropagationClient {
 
     // MARK: - Sync
 
-    /// Perform a full sync with the propagation node.
+    /// Perform a full sync with the propagation node (Python `/get` list → want/have).
     ///
-    /// Establishes a link, identifies this client, and requests the message list.
-    /// Messages are received and delivered via the registered callback.
-    ///
+    /// - Parameter transferLimitKB: Per-transfer kilobyte cap (Python LXMF common default 10_000).
     /// - Throws: If link establishment or communication fails.
-    public func sync() async throws {
+    public func sync(transferLimitKB: Int = PropagationConstants.defaultDeliveryPerTransferKB) async throws {
+        state = .linkEstablishing
+        logger.info("Establishing link to propagation node \(destinationHash.data.prefix(4).hexString)")
+
         do {
-            // Step 1: Establish link
-            state = .linkEstablishing
-            logger.info("Establishing link to propagation node \(destinationHash.data.prefix(4).hexString)")
-
-            let establishedLink: Link
-            do {
-                establishedLink = try await transport.establishLink(to: destinationHash, identity: identity)
-            } catch {
-                state = .linkFailed
-                logger.warning("Link establishment failed: \(error)")
-                throw error
-            }
-
+            try await transport.requestPath(to: destinationHash)
+            let establishedLink = try await transport.establishLink(to: destinationHash, identity: identity)
             self.link = establishedLink
+            try await establishedLink.waitForActive(timeout: 20)
             state = .linkEstablished
-            logger.info("Link established to propagation node")
 
-            // Step 2: Identify
             let identifyPacket = try await establishedLink.identify(identity: identity)
             try await transport.sendPacket(identifyPacket)
 
-            // Step 3: Request message list
             state = .requestSent
-            logger.info("Identify sent, requesting message list")
-
-            // Construct message list request: msgpack-encoded array of seen message IDs (as Data blobs)
-            let seenIds = Array(seenMessageIds)
-            let encoder = MessagePackEncoder()
-            let requestPayload = try encoder.encode(seenIds)
-
-            // Encrypt the request via the link and send as link data
-            let encryptedRequest = try await establishedLink.encrypt(requestPayload)
-            let linkId = await establishedLink.linkId
-            let requestPacket = Packet(
-                header: PacketHeader(
-                    headerType: .type1,
-                    propagationType: .broadcast,
-                    destinationType: .link,
-                    packetType: .data
-                ),
-                destinationHash: linkId,
-                context: .request,
-                data: encryptedRequest
+            let listPayload = Data([0x92, 0xC0, 0xC0])
+            let listResponse = try await transport.linkRequest(
+                on: establishedLink,
+                path: PropagationConstants.messageGetPath,
+                payload: listPayload
             )
-            try await transport.sendPacket(requestPacket)
 
-            // Step 4: Wait for and process response via link data callback
             state = .receiving
-
-            // Register link data handler for propagation responses
-            await transport.onLinkData { [weak self] packet, link in
-                guard let self = self else { return }
-                await self.handleLinkData(packet: packet, link: link)
+            let ids = parseBinArray(listResponse)
+            let wanted = ids.filter { !seenMessageIds.contains($0) }
+            guard !wanted.isEmpty else {
+                state = .complete
+                cleanupLink()
+                return
             }
 
+            var getPayload = Data()
+            getPayload.append(LXMFMsgpack.arrayHeader(count: 3))
+            getPayload.append(encodeBinArray(wanted))
+            getPayload.append(0xC0)
+            getPayload.append(LXMFMsgpack.uint(UInt64(transferLimitKB)))
+
+            let getResponse = try await transport.linkRequest(
+                on: establishedLink,
+                path: PropagationConstants.messageGetPath,
+                payload: getPayload
+            )
+
+            state = .responseReceived
+            for blob in parseBinArray(getResponse) {
+                await handleReceivedPropagationMessage(blob)
+            }
+            state = .complete
+            cleanupLink()
         } catch {
             if state != .linkFailed {
                 state = .failed
@@ -180,7 +169,26 @@ public actor PropagationClient {
         }
     }
 
-    // MARK: - Message List Processing
+    private func parseBinArray(_ payload: Data) -> [Data] {
+        let bytes = Array(payload)
+        guard let (count, next) = LXMFMsgpack.readArrayHeader(bytes: bytes, offset: 0) else { return [] }
+        var pos = next
+        var values: [Data] = []
+        for _ in 0..<count {
+            guard let (bin, after) = LXMFMsgpack.readBinOrStr(bytes: bytes, offset: pos) else { break }
+            values.append(bin)
+            pos = after
+        }
+        return values
+    }
+
+    private func encodeBinArray(_ values: [Data]) -> Data {
+        var out = LXMFMsgpack.arrayHeader(count: values.count)
+        for value in values { out.append(LXMFMsgpack.bin(value)) }
+        return out
+    }
+
+    // MARK: - Message List Processing (legacy filter helper)
 
     /// Filter a list of message entries to only those we want (not already seen).
     ///
@@ -262,69 +270,16 @@ public actor PropagationClient {
 
     // MARK: - Link Data Handling
 
-    /// Handle incoming link data from the propagation node.
-    ///
-    /// Processes two response types:
-    /// 1. Message list response (when state == .receiving): array of [messageId, timestamp, size]
-    /// 2. Individual message data (when state == .responseReceived): propagation-packed message
+    /// Legacy link-data demux retained for hosts that still feed PN blobs via DATA.
+    /// Primary sync uses `Transport.linkRequest` (`/get`).
     private func handleLinkData(packet: Packet, link: Link) async {
         guard let activeLink = self.link else { return }
-
-        // Only process data from our propagation link
         let activeLinkId = await activeLink.linkId
         let incomingLinkId = await link.linkId
         guard activeLinkId == incomingLinkId else { return }
-
         do {
-            // Decrypt the link data
             let plaintext = try await link.decrypt(packet.data)
-
-            if state == .receiving {
-                // Parse message list response: msgpack array of [messageId(bin), timestamp(float), size(int)]
-                let decoder = MessagePackDecoder()
-                let entries = try decoder.decode([MessageListEntry].self, from: plaintext)
-
-                let messageEntries = entries.map {
-                    MessageEntry(messageId: $0.messageId, timestamp: $0.timestamp, size: $0.size)
-                }
-
-                logger.info("Received message list with \(messageEntries.count) entries")
-
-                // Filter to wanted messages
-                let wanted = filterWantedMessages(messageEntries: messageEntries)
-
-                if wanted.isEmpty {
-                    state = .complete
-                    logger.info("No new messages from propagation node")
-                    cleanupLink()
-                    return
-                }
-
-                // Send wanted list back: msgpack array of message IDs
-                let wantedIds = wanted.map { $0.messageId }
-                let encoder = MessagePackEncoder()
-                let wantedPayload = try encoder.encode(wantedIds)
-                let encryptedWanted = try await activeLink.encrypt(wantedPayload)
-                let wantedPacket = Packet(
-                    header: PacketHeader(
-                        headerType: .type1,
-                        propagationType: .broadcast,
-                        destinationType: .link,
-                        packetType: .data
-                    ),
-                    destinationHash: activeLinkId,
-                    context: .response,
-                    data: encryptedWanted
-                )
-                try await transport.sendPacket(wantedPacket)
-
-                state = .responseReceived
-                logger.info("Requested \(wanted.count) messages from propagation node")
-
-            } else if state == .responseReceived {
-                // Individual message data — process propagation-packed message
-                await handleReceivedPropagationMessage(plaintext)
-            }
+            await handleReceivedPropagationMessage(plaintext)
         } catch {
             logger.warning("Failed to process propagation link data: \(error)")
             state = .transferFailed
