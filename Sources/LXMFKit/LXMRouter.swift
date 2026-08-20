@@ -74,6 +74,9 @@ public actor LXMRouter {
     /// Whether to automatically queue failed sends for retry on announce.
     public var autoQueueOnFailure: Bool = true
 
+    /// Display name used when `announce(displayName:)` is called without an argument.
+    public var localDisplayName: String = ""
+
     /// Set of seen message IDs for deduplication (T-04-06).
     private var seenMessageIds: [Data] = []
 
@@ -356,11 +359,26 @@ public actor LXMRouter {
 
     // MARK: - Announce
 
-    /// Announce this node's LXMF destination to the network.
+    /// Announce this node's LXMF destination using Python 0.5.0+ app_data.
+    ///
+    /// Packs `[display_name, stamp_cost|nil, [SF_COMPRESSION]]` so Sideband /
+    /// MeshChat peers can show a display name and negotiate stamp cost / compression.
+    public func announce(displayName: String? = nil, stampCost: Int? = nil) async throws {
+        if let displayName { localDisplayName = displayName }
+        let appData = LXMFAnnounce.packAppData(displayName: localDisplayName, stampCost: stampCost)
+        try await transport.sendAnnounce(for: destination, appData: appData)
+    }
+
+    /// Legacy announce entry point (raw app_data bytes).
     ///
     /// - Parameter appData: Optional application data to include in the announce.
-    public func announce(appData: Data? = nil) async throws {
-        try await transport.sendAnnounce(for: destination, appData: appData)
+    ///   When `nil`, packs 0.5.0+ app_data from `localDisplayName`.
+    public func announce(appData: Data?) async throws {
+        if let appData {
+            try await transport.sendAnnounce(for: destination, appData: appData)
+        } else {
+            try await announce(displayName: nil)
+        }
     }
 
     // MARK: - Incoming Message Handling
