@@ -304,7 +304,7 @@ public actor LXMRouter {
         if packed.count > LXMFConstants.linkPacketMdu {
             // Over-MDU payloads (images/files) use RNS Resource; PRF marks delivered.
             logger.info("sendDirect: msg=\(msgIdHex) packed=\(packed.count)B exceeds link MDU, sending as resource")
-            try await transport.sendResource(on: link, plaintext: packed, autoCompress: false)
+            try await transport.sendResource(on: link, plaintext: packed, autoCompress: peerCompressionEnabled(for: message.destination))
             pendingOutbound.removeValue(forKey: message.messageId)
             message.state = .delivered
             pendingReceipts[message.messageId] = message
@@ -995,6 +995,14 @@ public actor LXMRouter {
         let matching = outboundQueue.filter { $0.message.destination == destinationHash }.map(\.message)
         outboundQueue.removeAll { $0.message.destination == destinationHash }
         return matching
+    }
+
+    /// Honor peer SF_COMPRESSION from announce app_data for Resource autoCompress.
+    private func peerCompressionEnabled(for destination: TruncatedHash) -> Bool {
+        if let appData = knownPeers[destination]?.appData {
+            return LXMFAnnounce.compressionSupported(from: appData)
+        }
+        return true
     }
 
     // MARK: - Propagation

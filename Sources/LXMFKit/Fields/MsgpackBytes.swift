@@ -314,6 +314,9 @@ public enum LXMFMsgpack {
         return out
     }
 
+    /// Encode a msgpack nil (`0xC0`).
+    public static func nullValue() -> Data { Data([0xC0]) }
+
     /// Encode a `Double` as a msgpack `float64` (0xCB + 8 BE bytes).
     public static func float64(_ value: Double) -> Data {
         var bits = value.bitPattern.bigEndian

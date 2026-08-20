@@ -31,6 +31,9 @@ public enum LXMFConstants: Sendable {
     /// Python `RNS.Link.MDU` for LXMF direct payloads (bytes).
     public static let linkPacketMdu = 431
 
+    /// SF_COMPRESSION feature id in announce app_data feature list.
+    public static let sfCompression: UInt8 = 0x00
+
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
 }
