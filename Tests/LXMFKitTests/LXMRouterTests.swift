@@ -749,4 +749,58 @@ struct LXMRouterTests {
         #expect(count <= 10_000, "seenMessageIds should be capped at 10000")
         #expect(count > 0, "Should still have some entries")
     }
+
+    @Test("Non-LXMF link contexts such as linkIdentify are ignored")
+    func ignoresNonLXMFLinkContexts() async throws {
+        let transport = Transport()
+        let identity = Identity()
+        let router = await LXMRouter(transport: transport, identity: identity)
+
+        let collector = TestCollector<LXMessage>()
+        await router.onMessage { msg in
+            await collector.append(msg)
+        }
+
+        let (link, _) = try await makeActiveLinkPair()
+        let linkId = await link.linkId
+        let identifyPacket = Packet(
+            header: PacketHeader(
+                headerType: .type1,
+                propagationType: .broadcast,
+                destinationType: .link,
+                packetType: .data
+            ),
+            destinationHash: linkId,
+            context: .linkIdentify,
+            data: Data(repeating: 0xAA, count: 48)
+        )
+
+        await router.handleIncomingLinkDataForTesting(packet: identifyPacket, link: link)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await collector.count == 0, "linkIdentify must not be delivered as an LXMF message")
+    }
+}
+
+/// Create a pair of links that complete the 3-packet handshake (both active).
+private func makeActiveLinkPair() async throws -> (Link, Link) {
+    let initiatorIdentity = Identity()
+    let responderIdentity = Identity()
+    let destHash = responderIdentity.hash
+
+    let initiatorLink = Link.initiator(to: destHash, identity: initiatorIdentity)
+    let (requestPacket, rawBytes) = try await initiatorLink.createRequest()
+    let (responderLink, proofPacket) = try Link.respondToRequest(
+        rawPacket: rawBytes,
+        packet: requestPacket,
+        responderIdentity: responderIdentity
+    )
+    let proofRaw = try proofPacket.pack()
+    try await initiatorLink.processProof(
+        rawProofPacket: proofRaw,
+        proofPacket: proofPacket,
+        peerIdentity: responderIdentity
+    )
+    let rttPacket = try await initiatorLink.createRTTPacket()
+    try await responderLink.processRTT(packet: rttPacket)
+    return (initiatorLink, responderLink)
 }

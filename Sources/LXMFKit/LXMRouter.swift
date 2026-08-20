@@ -128,6 +128,11 @@ public actor LXMRouter {
         recordSeenMessage(messageId)
     }
 
+    /// Invoke inbound link demux for tests (non-LXMF context filtering).
+    public func handleIncomingLinkDataForTesting(packet: Packet, link: Link) async {
+        await handleIncomingLinkData(packet: packet, link: link)
+    }
+
     // MARK: - Initialization
 
     /// Create an LXMRouter and register with the transport layer.
@@ -367,6 +372,15 @@ public actor LXMRouter {
 
     /// Handle incoming link data (direct delivery messages).
     private func handleIncomingLinkData(packet: Packet, link: Link) async {
+        // Skip non-LXMF contexts (e.g. linkIdentify) — only `.none` carries
+        // LXMF message ciphertext on the link.
+        guard packet.context == .none else {
+            logger.debug(
+                "handleIncomingLinkData: ignoring non-message context=\(String(describing: packet.context)) link=\(packet.destinationHash.data.prefix(4).hexEncodedString)"
+            )
+            return
+        }
+
         let linkId = await link.linkId
         logger.debug("handleIncomingLinkData: link=\(linkId.data.prefix(4).hexEncodedString) ciphertext=\(packet.data.count) bytes")
         do {
