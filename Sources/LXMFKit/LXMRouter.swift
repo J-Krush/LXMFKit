@@ -365,9 +365,12 @@ public actor LXMRouter {
             var message = try LXMessage.unpack(from: decrypted)
             logger.info("handleIncomingLinkData: link=\(linkId.data.prefix(4).hexEncodedString) decoded msg=\(message.messageId.prefix(4).hexEncodedString) src=\(message.source.data.prefix(4).hexEncodedString) content=\(message.content.count)B")
 
-            // Deduplicate
-            guard !isSeenMessage(message.messageId) else {
-                logger.debug("Duplicate direct message dropped: \(message.messageId.prefix(4).hexEncodedString)")
+            // Deduplicate for app delivery, but still re-prove missed first proofs.
+            if isSeenMessage(message.messageId) {
+                logger.info(
+                    "Duplicate direct message \(message.messageId.prefix(4).hexEncodedString) on link=\(linkId.data.prefix(4).hexEncodedString) — re-sending delivery proof"
+                )
+                try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
                 return
             }
 
@@ -390,13 +393,12 @@ public actor LXMRouter {
             // Update message state
             message.state = .delivered
 
-            // Deliver to callbacks
+            // Prove before app callbacks so short-lived link peers still receive the proof.
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
+
             for callback in deliveryCallbacks {
                 await callback(message)
             }
-
-            // Link delivery: return proof on the same link (Python Link.prove_packet).
-            try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
 
         } catch {
             logger.warning("Failed to handle incoming link data: \(error)")
@@ -455,9 +457,14 @@ public actor LXMRouter {
         let srcHex = message.source.data.prefix(4).hexEncodedString
         logger.info("handleIncomingPacketData: decoded msg=\(msgIdHex) src=\(srcHex) -> \(dstHex) content=\(message.content.count)B")
 
-        // Deduplicate
-        guard !isSeenMessage(message.messageId) else {
-            logger.debug("Duplicate opportunistic message dropped: \(msgIdHex)")
+        // Deduplicate for app delivery, but still re-prove missed first proofs.
+        if isSeenMessage(message.messageId) {
+            logger.info("Duplicate opportunistic message \(msgIdHex) — re-sending delivery proof")
+            do {
+                try await sendDeliveryProof(for: packet, senderHash: message.source, link: nil)
+            } catch {
+                logger.warning("handleIncomingPacketData: failed to re-send proof for msg=\(msgIdHex): \(error)")
+            }
             return
         }
 
@@ -484,16 +491,15 @@ public actor LXMRouter {
         deliveryMessage.state = .delivered
         deliveryMessage.method = .opportunistic
 
-        // Deliver to callbacks
-        for callback in deliveryCallbacks {
-            await callback(deliveryMessage)
-        }
-
-        // Opportunistic: prove to ProofDestination (truncated packet hash).
+        // Prove before app callbacks so reverse-routing starts immediately.
         do {
             try await sendDeliveryProof(for: packet, senderHash: message.source, link: nil)
         } catch {
             logger.warning("handleIncomingPacketData: failed to send delivery proof for msg=\(msgIdHex): \(error)")
+        }
+
+        for callback in deliveryCallbacks {
+            await callback(deliveryMessage)
         }
     }
 

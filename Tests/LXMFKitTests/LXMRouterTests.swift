@@ -650,6 +650,72 @@ struct LXMRouterTests {
         #expect(foundExplicitProof, "Router should emit an explicit delivery proof")
     }
 
+    @Test("Duplicate opportunistic inbound re-proves once without re-delivering to app")
+    func duplicateOpportunisticInboundReproves() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+
+        let receiverIdentity = Identity()
+        let router = await LXMRouter(transport: transport, identity: receiverIdentity)
+        let receiverDest = await router.destination
+
+        let senderIdentity = Identity()
+        let senderDest = Destination(
+            identity: senderIdentity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+
+        var message = try LXMessage.compose(
+            destination: receiverDest.hash,
+            source: senderDest.hash,
+            sourceIdentity: senderIdentity,
+            title: "Retry",
+            content: "missed-proof",
+            fields: [:],
+            method: .opportunistic
+        )
+        let packed = message.pack()
+        let bodyPlaintext = Data(packed.dropFirst(LXMFConstants.destinationLength))
+        let encrypted = try senderIdentity.encrypt(plaintext: bodyPlaintext, for: receiverIdentity)
+        let dataPacket = Packet(
+            header: PacketHeader(
+                headerType: .type1,
+                propagationType: .broadcast,
+                destinationType: .single,
+                packetType: .data
+            ),
+            destinationHash: receiverDest.hash,
+            context: .none,
+            data: encrypted
+        )
+        let raw = try dataPacket.pack()
+
+        let deliveries = TestCollector<LXMessage>()
+        await router.onMessage { msg in
+            await deliveries.append(msg)
+        }
+
+        await mock.feedPacket(raw)
+        try await Task.sleep(for: .milliseconds(400))
+        await mock.feedPacket(raw)
+        try await Task.sleep(for: .milliseconds(400))
+
+        #expect(await deliveries.count == 1, "App should see the message only once")
+
+        let proofs = await mock.allSentPackets().compactMap { raw -> Packet? in
+            guard let packet = try? Packet.unpack(raw),
+                  packet.header.packetType == .proof else { return nil }
+            return packet
+        }
+        #expect(proofs.count >= 2, "Duplicate inbound should re-send a delivery proof")
+        for proof in proofs {
+            #expect(proof.data.count == 96)
+        }
+    }
+
     @Test("Announce handler populates knownPeers with PeerInfo")
     func announceHandlerPopulatesPeers() async throws {
         let transport = Transport()
