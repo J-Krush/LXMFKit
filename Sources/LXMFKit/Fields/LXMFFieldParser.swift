@@ -55,6 +55,84 @@ public enum LXMFFieldParser {
         return LXMFImageField(format: formatString, imageData: imageData)
     }
 
+    /// Encode an image field as LXMF FIELD_IMAGE msgpack: `[format_string, image_bytes]`.
+    public static func encodeImage(_ field: LXMFImageField) -> Data {
+        var out = LXMFMsgpack.arrayHeader(count: 2)
+        out.append(LXMFMsgpack.str(field.format))
+        out.append(LXMFMsgpack.bin(field.imageData))
+        return out
+    }
+
+    /// Encode LXMF FIELD_FILE_ATTACHMENTS: `[[filename, file_bytes], ...]`.
+    public static func encodeFileAttachments(_ attachments: [LXMFFileAttachment]) -> Data {
+        var out = LXMFMsgpack.arrayHeader(count: attachments.count)
+        for attachment in attachments {
+            out.append(LXMFMsgpack.arrayHeader(count: 2))
+            out.append(LXMFMsgpack.str(attachment.fileName))
+            out.append(LXMFMsgpack.bin(attachment.fileData))
+        }
+        return out
+    }
+
+    /// Encode FIELD_AUDIO: `[codec_mode_uint, audio_bin]`.
+    public static func encodeAudio(_ field: LXMFAudioField) -> Data {
+        var out = LXMFMsgpack.arrayHeader(count: 2)
+        out.append(LXMFMsgpack.uint(UInt64(field.codecMode)))
+        out.append(LXMFMsgpack.bin(field.audioData))
+        return out
+    }
+
+    /// Encode FIELD_ICON_APPEARANCE: `[name, fg_rgb, bg_rgb]`.
+    public static func encodeIconAppearance(_ field: LXMFIconAppearance) -> Data {
+        var out = LXMFMsgpack.arrayHeader(count: 3)
+        out.append(LXMFMsgpack.str(field.name))
+        out.append(LXMFMsgpack.bin(field.fgColor))
+        out.append(LXMFMsgpack.bin(field.bgColor))
+        return out
+    }
+
+    // MARK: - Commands Parsing
+
+    /// Parse FIELD_COMMANDS (array of command maps). Malformed entries are skipped.
+    public static func parseCommands(from data: Data) -> [[UInt8: Data]] {
+        let bytes = Array(data)
+        var offset = 0
+        guard let outerLen = readArrayLength(bytes: bytes, offset: &offset) else { return [] }
+        var commands: [[UInt8: Data]] = []
+        for _ in 0..<outerLen {
+            guard offset < bytes.count else { break }
+            guard let (mapLen, afterMap) = LXMFMsgpack.readMapHeader(bytes: bytes, offset: offset) else { break }
+            offset = afterMap
+            var command: [UInt8: Data] = [:]
+            for _ in 0..<mapLen {
+                guard let (key, afterKey) = LXMFMsgpack.readUnsignedInt(bytes: bytes, offset: offset),
+                      key <= UInt8.max else { break }
+                offset = afterKey
+                guard let span = LXMFMsgpack.valueSpan(bytes: bytes, offset: offset) else { break }
+                command[UInt8(key)] = Data(bytes[span])
+                offset = span.upperBound
+            }
+            if !command.isEmpty { commands.append(command) }
+        }
+        return commands
+    }
+
+    /// True when the command list contains Sideband's telemetry-request.
+    ///
+    /// Callers may drop these on receive rather than failing the whole message.
+    public static func containsSidebandTelemetryRequest(in data: Data) -> Bool {
+        parseCommands(from: data).contains { command in
+            command.keys.contains(LXMFConstants.sidebandTelemetryRequest)
+        }
+    }
+
+    /// Encode FIELD_COMMANDS from an array of raw msgpack map values.
+    public static func encodeCommands(_ commandMaps: [Data]) -> Data {
+        var out = LXMFMsgpack.arrayHeader(count: commandMaps.count)
+        for map in commandMaps { out.append(map) }
+        return out
+    }
+
     // MARK: - File Attachment Parsing
 
     /// Parse LXMF FIELD_FILE_ATTACHMENTS from raw msgpack bytes.
