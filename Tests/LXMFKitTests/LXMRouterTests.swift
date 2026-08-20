@@ -558,14 +558,15 @@ struct LXMRouterTests {
         let pendingCount = await router.pendingReceiptCount
         #expect(pendingCount == 1, "Should have 1 pending receipt after sendOpportunistic")
 
-        // Simulate a proof packet from the receiver:
-        // The receiver signs the packet hash (truncated SHA-256 of the hashable part).
-        // We need to reconstruct what the sent packet's hash was.
-        // Use addSentPacketHash to inject a known hash for testing.
-        let fakePacketHash = Data(SHA256.hash(data: Data("test-packet-hash".utf8))).prefix(16)
-        await router.addSentPacketHash(Data(fakePacketHash), for: message.messageId)
+        // Simulate an explicit 96-byte proof (Python PacketReceipt.EXPL_LENGTH):
+        // full 32-byte packet hash + Ed25519 signature over that hash.
+        let fakePacketHash = Data(SHA256.hash(data: Data("test-packet-hash".utf8)))
+        await router.addSentPacketHash(fakePacketHash, for: message.messageId)
 
-        let proofSignature = try receiverIdentity.sign(Data(fakePacketHash))
+        let proofSignature = try receiverIdentity.sign(fakePacketHash)
+        let proofData = fakePacketHash + proofSignature
+        #expect(proofData.count == 96, "Explicit proof body must be 96 bytes")
+        let proofDest = try TruncatedHash(Data(fakePacketHash.prefix(16)))
         let proofPacket = Packet(
             header: PacketHeader(
                 headerType: .type1,
@@ -573,9 +574,9 @@ struct LXMRouterTests {
                 destinationType: .single,
                 packetType: .proof
             ),
-            destinationHash: senderDest.hash,  // Proof addressed to sender (us)
+            destinationHash: proofDest,
             context: .none,
-            data: proofSignature
+            data: proofData
         )
         await router.processDeliveryProof(proofPacket)
 
@@ -588,6 +589,65 @@ struct LXMRouterTests {
         if let delivered = await receiptCollector.first {
             #expect(delivered.state == .delivered)
         }
+    }
+
+    @Test("Inbound opportunistic message emits explicit 96-byte proof to ProofDestination")
+    func opportunisticInboundEmitsExplicitProof() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+
+        let receiverIdentity = Identity()
+        let router = await LXMRouter(transport: transport, identity: receiverIdentity)
+        let receiverDest = await router.destination
+
+        let senderIdentity = Identity()
+        let senderDest = Destination(
+            identity: senderIdentity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+
+        var message = try LXMessage.compose(
+            destination: receiverDest.hash,
+            source: senderDest.hash,
+            sourceIdentity: senderIdentity,
+            title: "Proof shape",
+            content: "explicit",
+            fields: [:],
+            method: .opportunistic
+        )
+        let packed = message.pack()
+        let bodyPlaintext = Data(packed.dropFirst(LXMFConstants.destinationLength))
+        let encrypted = try senderIdentity.encrypt(plaintext: bodyPlaintext, for: receiverIdentity)
+        let dataPacket = Packet(
+            header: PacketHeader(
+                headerType: .type1,
+                propagationType: .broadcast,
+                destinationType: .single,
+                packetType: .data
+            ),
+            destinationHash: receiverDest.hash,
+            context: .none,
+            data: encrypted
+        )
+        await mock.feedPacket(try dataPacket.pack())
+        try await Task.sleep(for: .milliseconds(400))
+
+        let sent = await mock.allSentPackets()
+        var foundExplicitProof = false
+        for raw in sent {
+            guard let packet = try? Packet.unpack(raw),
+                  packet.header.packetType == .proof else { continue }
+            #expect(packet.data.count == 96, "Proof payload must be packet_hash(32)+sig(64)")
+            #expect(packet.header.destinationType == .single)
+            // Opportunistic proofs address truncated packet hash, not the sender LXMF dest.
+            #expect(packet.destinationHash != senderDest.hash)
+            foundExplicitProof = true
+            break
+        }
+        #expect(foundExplicitProof, "Router should emit an explicit delivery proof")
     }
 
     @Test("Announce handler populates knownPeers with PeerInfo")

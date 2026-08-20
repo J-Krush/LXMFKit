@@ -28,6 +28,12 @@ public enum LXMFConstants: Sendable {
     /// but encrypted adds overhead. Practical limit ~295 bytes content.
     public static let opportunisticMaxContent = 295
 
+    /// Python `RNS.Link.MDU` for LXMF direct payloads (bytes).
+    public static let linkPacketMdu = 431
+
+    /// SF_COMPRESSION feature id in announce app_data feature list.
+    public static let sfCompression: UInt8 = 0x00
+
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
 }
@@ -110,4 +116,35 @@ public enum LXMessageState: UInt8, Sendable {
     case sent       = 0x04
     case delivered  = 0x05
     case failed     = 0xFF
+}
+
+/// Outbound retry policy matching Python `LXMRouter` (`LXMF/LXMRouter.py`).
+public struct LXMFDeliveryPolicy: Sendable {
+    /// Python `MAX_DELIVERY_ATTEMPTS`.
+    public var maxDeliveryAttempts: Int
+    /// Python `DELIVERY_RETRY_WAIT` (seconds).
+    public var deliveryRetryWait: TimeInterval
+    /// Python `PROCESSING_INTERVAL` (seconds).
+    public var processingInterval: TimeInterval
+    /// Python `PATH_REQUEST_WAIT` (seconds).
+    public var pathRequestWait: TimeInterval
+    /// Python `MAX_PATHLESS_TRIES`.
+    public var maxPathlessTries: Int
+
+    public init(
+        maxDeliveryAttempts: Int = 5,
+        deliveryRetryWait: TimeInterval = 10,
+        processingInterval: TimeInterval = 4,
+        pathRequestWait: TimeInterval = 7,
+        maxPathlessTries: Int = 1
+    ) {
+        self.maxDeliveryAttempts = maxDeliveryAttempts
+        self.deliveryRetryWait = deliveryRetryWait
+        self.processingInterval = processingInterval
+        self.pathRequestWait = pathRequestWait
+        self.maxPathlessTries = maxPathlessTries
+    }
+
+    /// Defaults from Python LXMF.
+    public static let pythonRNS = LXMFDeliveryPolicy()
 }

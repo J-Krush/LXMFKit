@@ -35,6 +35,13 @@ public actor LXMRouter {
         public let appData: Data?
     }
 
+    /// Pending outbound job retried until proof or max attempts (Python `pending_outbound`).
+    struct OutboundJob {
+        var message: LXMessage
+        var attempts: Int
+        var nextAttemptAt: Date
+    }
+
     // MARK: - Private State
 
     /// The underlying Reticulum transport layer.
@@ -65,7 +72,16 @@ public actor LXMRouter {
     /// Discovered LXMF peers, keyed by destination hash.
     private var knownPeers: [TruncatedHash: PeerInfo] = [:]
 
-    /// Outbound message queue for retry-on-announce (PROP-05).
+    /// Outbound jobs retried until a proof arrives or max attempts.
+    private var pendingOutbound: [Data: OutboundJob] = [:]
+
+    /// Background processor matching Python `PROCESSING_INTERVAL`.
+    private var outboundProcessorTask: Task<Void, Never>?
+
+    /// Retry / path-wait timings (Python `LXMRouter` constants).
+    private var deliveryPolicy: LXMFDeliveryPolicy
+
+    /// Outbound message queue for retry-on-announce after terminal failure.
     private var outboundQueue: [(message: LXMessage, queuedAt: Date)] = []
 
     /// Maximum outbound queue size (T-06-03: bounded growth).
@@ -99,6 +115,9 @@ public actor LXMRouter {
 
     /// Number of queued outbound messages (for testing).
     public func queuedMessageCount() -> Int { outboundQueue.count }
+
+    /// Number of pending outbound jobs (for testing).
+    public func pendingOutboundCount() -> Int { pendingOutbound.count }
 
     /// Return queued messages for a given destination hash (for testing/inspection).
     public func queuedMessages(for destinationHash: TruncatedHash) -> [LXMessage] {
@@ -135,9 +154,15 @@ public actor LXMRouter {
     /// - Parameters:
     ///   - transport: The Reticulum transport to use for sending/receiving.
     ///   - identity: This node's identity for signing and decryption.
-    public init(transport: Transport, identity: Identity) async {
+    ///   - deliveryPolicy: Retry timings. Defaults match Python `LXMRouter`.
+    public init(
+        transport: Transport,
+        identity: Identity,
+        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS
+    ) async {
         self.transport = transport
         self.identity = identity
+        self.deliveryPolicy = deliveryPolicy
         self.destination = Destination(
             identity: identity,
             direction: .in,
@@ -160,6 +185,9 @@ public actor LXMRouter {
         }
         await transport.onProof { [weak self] packet in
             await self?.processDeliveryProof(packet)
+        }
+        await transport.onIncomingResource { [weak self] data, link in
+            await self?.handleIncomingResource(data, link: link)
         }
     }
 
@@ -190,33 +218,39 @@ public actor LXMRouter {
 
     /// Send a message using the appropriate delivery method.
     ///
-    /// Dispatches to `sendDirect` or `sendOpportunistic` based on `message.method`.
-    /// If sending fails and `autoQueueOnFailure` is true, the message is queued
-    /// for automatic retry when the recipient announces.
+    /// Enqueues the message on the Python `pending_outbound` list and starts
+    /// delivery attempts immediately. Returns after the first attempt is
+    /// *started* (link request or opportunistic packet), not after a proof.
+    /// Further attempts run every `processingInterval` until a delivery proof
+    /// arrives or `maxDeliveryAttempts` is exhausted (then `.failed`).
     ///
     /// - Parameter message: The message to send (state will be updated).
     public func send(_ message: inout LXMessage) async throws {
+        if pendingOutbound[message.messageId] != nil {
+            if let job = pendingOutbound[message.messageId] {
+                message = job.message
+            }
+            return
+        }
         let destHex = message.destination.data.prefix(4).hexEncodedString
         let msgIdHex = message.messageId.prefix(4).hexEncodedString
         logger.info("send: msg=\(msgIdHex) -> \(destHex) method=\(message.method) contentBytes=\(message.content.count)")
-        do {
-            switch message.method {
-            case .direct:
-                try await sendDirect(&message)
-            case .opportunistic:
-                try await sendOpportunistic(&message)
-            case .propagated:
-                throw LXMFError.invalidPayload("Propagated delivery not yet supported")
-            }
-            logger.info("send: msg=\(msgIdHex) state=\(message.state) (success path)")
-        } catch {
-            logger.warning("send failed: msg=\(msgIdHex) -> \(destHex) method=\(message.method) error=\(error) autoQueue=\(autoQueueOnFailure)")
-            if autoQueueOnFailure {
-                enqueueMessage(message)
-                logger.info("send: msg=\(msgIdHex) enqueued for retry on next announce; queueSize=\(outboundQueue.count)")
-            }
-            throw error
+
+        message.state = .outbound
+        pendingReceipts[message.messageId] = message
+        pendingOutbound[message.messageId] = OutboundJob(
+            message: message,
+            attempts: 0,
+            nextAttemptAt: Date()
+        )
+        startOutboundProcessor()
+        await tickOutbound()
+        if let job = pendingOutbound[message.messageId] {
+            message = job.message
+        } else if let updated = pendingReceipts[message.messageId] {
+            message = updated
         }
+        logger.info("send: msg=\(msgIdHex) state=\(message.state) (outbound processor)")
     }
 
     /// Send a message via direct delivery over a Reticulum link.
@@ -266,8 +300,19 @@ public actor LXMRouter {
         }
         logger.info("sendDirect: msg=\(msgIdHex) link active, encrypting payload")
 
-        // Encrypt packed message with link Token
         let packed = message.pack()
+        if packed.count > LXMFConstants.linkPacketMdu {
+            // Over-MDU payloads (images/files) use RNS Resource; PRF marks delivered.
+            logger.info("sendDirect: msg=\(msgIdHex) packed=\(packed.count)B exceeds link MDU, sending as resource")
+            try await transport.sendResource(on: link, plaintext: packed, autoCompress: peerCompressionEnabled(for: message.destination))
+            pendingOutbound.removeValue(forKey: message.messageId)
+            message.state = .delivered
+            pendingReceipts[message.messageId] = message
+            logger.info("sendDirect: msg=\(msgIdHex) resource complete (delivered)")
+            return
+        }
+
+        // Encrypt packed message with link Token
         let encrypted = try await link.encrypt(packed)
 
         // Create link-addressed data packet with context .none
@@ -285,14 +330,8 @@ public actor LXMRouter {
         logger.info("sendDirect: msg=\(msgIdHex) sending packet (\(encrypted.count) encrypted bytes) over link \(linkId.data.prefix(4).hexEncodedString)")
         try await transport.sendPacket(packet)
 
-        // Compute and store packet hash for proof matching
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        // Store the full 32-byte hash. Modern RNS link delivery proofs carry
-        // the responder's signing public key + a signature over this full hash;
-        // we need every byte to verify.
-        sentPacketHashes[message.messageId] = fullHash
+        // Store Python-compatible full packet hash for proof matching.
+        sentPacketHashes[message.messageId] = try fullPacketHash(for: packet)
 
         // Track pending receipt and update state
         pendingReceipts[message.messageId] = message
@@ -340,14 +379,8 @@ public actor LXMRouter {
         )
         try await transport.sendPacket(packet)
 
-        // Compute and store packet hash for proof matching
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        // Store the full 32-byte hash. Modern RNS link delivery proofs carry
-        // the responder's signing public key + a signature over this full hash;
-        // we need every byte to verify.
-        sentPacketHashes[message.messageId] = fullHash
+        // Store Python-compatible full packet hash for proof matching.
+        sentPacketHashes[message.messageId] = try fullPacketHash(for: packet)
 
         // Track pending receipt and update state
         pendingReceipts[message.messageId] = message
@@ -407,8 +440,8 @@ public actor LXMRouter {
                 await callback(message)
             }
 
-            // Send delivery proof addressed to sender's LXMF destination
-            try await sendDeliveryProof(for: packet, senderHash: message.source)
+            // Link delivery: return proof on the same link (Python Link.prove_packet).
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
 
         } catch {
             logger.warning("Failed to handle incoming link data: \(error)")
@@ -501,9 +534,9 @@ public actor LXMRouter {
             await callback(deliveryMessage)
         }
 
-        // Send delivery proof addressed to sender's LXMF destination
+        // Opportunistic: prove to ProofDestination (truncated packet hash).
         do {
-            try await sendDeliveryProof(for: packet, senderHash: message.source)
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: nil)
         } catch {
             logger.warning("handleIncomingPacketData: failed to send delivery proof for msg=\(msgIdHex): \(error)")
         }
@@ -513,35 +546,88 @@ public actor LXMRouter {
 
     /// Send a delivery proof for a received message packet.
     ///
-    /// The proof is the recipient's Ed25519 signature of the packet's hashable part hash,
-    /// addressed to the sender's LXMF destination so they can match it to their pending receipt.
+    /// Matches Python RNS explicit proofs (`packet_hash(32) + signature(64)`):
+    /// - Link delivery: proof is sent back over the same link (`Link.prove_packet`).
+    /// - Opportunistic: proof is addressed to the truncated packet hash
+    ///   (`ProofDestination`) so transport hubs can reverse-route it.
     ///
     /// - Parameters:
     ///   - packet: The received data packet to prove.
     ///   - senderHash: The sender's LXMF destination hash (from `message.source`).
-    private func sendDeliveryProof(for packet: Packet, senderHash: TruncatedHash) async throws {
-        // Compute hash of the packet's hashable content
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        let packetHash = fullHash.prefix(16)  // Truncated hash: 16 bytes
+    ///   - link: Active link when the message arrived via direct delivery.
+    private func sendDeliveryProof(
+        for packet: Packet,
+        senderHash: TruncatedHash,
+        link: Link?
+    ) async throws {
+        let fullHash = try fullPacketHash(for: packet)
+        let proofSignature = try identity.sign(fullHash)
+        // Explicit proof layout expected by Sideband / MeshChat / Python RNS.
+        let proofData = fullHash + proofSignature
 
-        // Sign the packet hash as proof
-        let proofSignature = try identity.sign(Data(packetHash))
-
-        // Build proof packet addressed to the sender's LXMF destination
-        let proofPacket = Packet(
-            header: PacketHeader(
-                headerType: .type1,
-                propagationType: .broadcast,
-                destinationType: .single,
-                packetType: .proof
-            ),
-            destinationHash: senderHash,
-            context: .none,
-            data: proofSignature
-        )
+        let proofPacket: Packet
+        if let link {
+            let linkId = await link.linkId
+            logger.info(
+                "sendDeliveryProof: link=\(linkId.data.prefix(4).hexEncodedString) src=\(senderHash.data.prefix(4).hexEncodedString) explicit \(proofData.count)B"
+            )
+            proofPacket = Packet(
+                header: PacketHeader(
+                    headerType: .type1,
+                    propagationType: .broadcast,
+                    destinationType: .link,
+                    packetType: .proof
+                ),
+                destinationHash: linkId,
+                context: .none,
+                data: proofData
+            )
+        } else {
+            // Python ProofDestination.hash = packet.get_hash()[:16]
+            let proofDest = try TruncatedHash(Data(fullHash.prefix(16)))
+            logger.info(
+                "sendDeliveryProof: opportunistic proofDest=\(proofDest.data.prefix(4).hexEncodedString) src=\(senderHash.data.prefix(4).hexEncodedString) explicit \(proofData.count)B"
+            )
+            proofPacket = Packet(
+                header: PacketHeader(
+                    headerType: .type1,
+                    propagationType: .broadcast,
+                    destinationType: .single,
+                    packetType: .proof
+                ),
+                destinationHash: proofDest,
+                context: .none,
+                data: proofData
+            )
+        }
         try await transport.sendPacket(proofPacket)
+    }
+
+    /// Full SHA-256 of a packet's hashable part, matching Python `Packet.get_hash()`.
+    ///
+    /// Intentionally does **not** use `Packet.hashablePart`, which trims trailing
+    /// signalling bytes for link-request ID derivation. Delivery proofs must hash
+    /// the complete payload the way Python RNS does.
+    private func fullPacketHash(for packet: Packet) throws -> Data {
+        let raw = try packet.pack()
+        guard !raw.isEmpty else {
+            return Data(SHA256.hash(data: Data()))
+        }
+
+        let maskedFlags = raw[raw.startIndex] & 0x0F
+        let skipOffset: Int
+        switch packet.header.headerType {
+        case .type1:
+            skipOffset = 2
+        case .type2:
+            skipOffset = 2 + ReticulumConstants.truncatedHashLength
+        }
+
+        var hashable = Data([maskedFlags])
+        if raw.count > skipOffset {
+            hashable.append(raw.suffix(from: raw.startIndex + skipOffset))
+        }
+        return Data(SHA256.hash(data: hashable))
     }
 
     /// Process an incoming delivery proof for a pending message.
@@ -662,6 +748,7 @@ public actor LXMRouter {
                 message.state = .delivered
                 pendingReceipts.removeValue(forKey: messageId)
                 sentPacketHashes.removeValue(forKey: messageId)
+                pendingOutbound.removeValue(forKey: messageId)
                 logger.info("delivery proof matched msg=\(messageId.prefix(4).hexEncodedString) — \(verifyReason)")
                 for callback in receiptCallbacks {
                     await callback(message)
@@ -703,15 +790,169 @@ public actor LXMRouter {
             await callback(peerInfo)
         }
 
-        // PROP-05: Retry queued messages for this destination
+        // PROP-05: Re-run terminal-failed messages when the peer announces.
         let dequeuedMessages = dequeueMessages(for: result.destinationHash)
         for dequeuedMsg in dequeuedMessages {
-            Task { [weak self] in
-                var msg = dequeuedMsg
-                // Use retrySend to avoid re-queuing on repeated failure
-                try? await self?.retrySend(&msg)
+            var msg = dequeuedMsg
+            msg.state = .outbound
+            pendingReceipts[msg.messageId] = msg
+            pendingOutbound[msg.messageId] = OutboundJob(
+                message: msg,
+                attempts: 0,
+                nextAttemptAt: Date()
+            )
+        }
+        if !dequeuedMessages.isEmpty {
+            startOutboundProcessor()
+        }
+    }
+
+    // MARK: - Outbound processor (Python LXMRouter pending_outbound)
+
+    private func notifyReceipt(_ message: LXMessage) async {
+        for callback in receiptCallbacks {
+            await callback(message)
+        }
+    }
+
+    private func startOutboundProcessor() {
+        guard outboundProcessorTask == nil else { return }
+        outboundProcessorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let remaining = await self.pendingOutboundCount()
+                if remaining == 0 {
+                    await self.clearOutboundProcessor()
+                    return
+                }
+                await self.tickOutbound()
+                let interval = await self.processorSleepInterval()
+                try? await Task.sleep(nanoseconds: interval)
             }
         }
+    }
+
+    private func clearOutboundProcessor() {
+        outboundProcessorTask = nil
+    }
+
+    private func processorSleepInterval() -> UInt64 {
+        UInt64(max(deliveryPolicy.processingInterval, 0.05) * 1_000_000_000)
+    }
+
+    private func tickOutbound() async {
+        let ids = Array(pendingOutbound.keys)
+        for id in ids {
+            await tickJob(id)
+        }
+    }
+
+    private func tickJob(_ messageId: Data) async {
+        guard var job = pendingOutbound[messageId] else { return }
+        if job.message.state == .delivered || job.message.state == .failed {
+            pendingOutbound.removeValue(forKey: messageId)
+            return
+        }
+        if job.attempts >= deliveryPolicy.maxDeliveryAttempts {
+            await failJob(messageId, job: job)
+            return
+        }
+        guard Date() >= job.nextAttemptAt else { return }
+
+        job.attempts += 1
+        job.message.state = .sending
+        pendingOutbound[messageId] = job
+        pendingReceipts[messageId] = job.message
+        await notifyReceipt(job.message)
+
+        switch job.message.method {
+        case .direct:
+            await tickDirect(&job)
+        case .opportunistic:
+            await tickOpportunistic(&job)
+        case .propagated:
+            await failJob(messageId, job: job)
+            return
+        }
+
+        if job.message.state == .delivered || job.message.state == .failed {
+            pendingOutbound.removeValue(forKey: messageId)
+            return
+        }
+        pendingOutbound[messageId] = job
+        pendingReceipts[messageId] = job.message
+    }
+
+    private func tickDirect(_ job: inout OutboundJob) async {
+        let dest = job.message.destination
+        let msgIdHex = job.message.messageId.prefix(4).hexEncodedString
+        let hasPath = await transport.routingTable.hasPath(for: dest)
+
+        if job.attempts == deliveryPolicy.maxPathlessTries + 1, hasPath {
+            logger.info("outbound: msg=\(msgIdHex) dropping stale path and rediscovering")
+            await transport.dropPath(dest)
+            try? await transport.requestPath(to: dest)
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.pathRequestWait)
+            return
+        }
+        if hasPath {
+            logger.info("outbound: msg=\(msgIdHex) establishing link attempt \(job.attempts)/\(deliveryPolicy.maxDeliveryAttempts)")
+            do {
+                try await sendDirect(&job.message)
+                job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.deliveryRetryWait)
+                await notifyReceipt(job.message)
+            } catch {
+                logger.warning("outbound: msg=\(msgIdHex) establishLink/send failed: \(error)")
+                job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.pathRequestWait)
+            }
+        } else {
+            logger.info("outbound: msg=\(msgIdHex) no path, requesting (attempt \(job.attempts)/\(deliveryPolicy.maxDeliveryAttempts))")
+            try? await transport.requestPath(to: dest)
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.pathRequestWait)
+        }
+    }
+
+    private func tickOpportunistic(_ job: inout OutboundJob) async {
+        let dest = job.message.destination
+        let msgIdHex = job.message.messageId.prefix(4).hexEncodedString
+        let hasPath = await transport.routingTable.hasPath(for: dest)
+
+        if job.attempts == deliveryPolicy.maxPathlessTries + 1, hasPath {
+            logger.info("outbound: msg=\(msgIdHex) opportunistic drop_path rediscover")
+            await transport.dropPath(dest)
+            try? await transport.requestPath(to: dest)
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.pathRequestWait)
+            return
+        }
+        if job.attempts > deliveryPolicy.maxPathlessTries && !hasPath {
+            logger.info("outbound: msg=\(msgIdHex) opportunistic path request after \(job.attempts) tries")
+            try? await transport.requestPath(to: dest)
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.pathRequestWait)
+            return
+        }
+
+        logger.info("outbound: msg=\(msgIdHex) opportunistic attempt \(job.attempts)/\(deliveryPolicy.maxDeliveryAttempts)")
+        do {
+            try await sendOpportunistic(&job.message)
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.deliveryRetryWait)
+            await notifyReceipt(job.message)
+        } catch {
+            logger.warning("outbound: msg=\(msgIdHex) opportunistic send failed: \(error)")
+            try? await transport.requestPath(to: dest)
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.pathRequestWait)
+        }
+    }
+
+    private func failJob(_ messageId: Data, job: OutboundJob) async {
+        var message = job.message
+        message.state = .failed
+        pendingOutbound.removeValue(forKey: messageId)
+        pendingReceipts[messageId] = message
+        logger.warning("outbound: msg=\(messageId.prefix(4).hexEncodedString) failed after \(job.attempts) attempts")
+        if autoQueueOnFailure {
+            enqueueMessage(message)
+        }
+        await notifyReceipt(message)
     }
 
     // MARK: - Retry Send (no re-queue)
@@ -756,7 +997,32 @@ public actor LXMRouter {
         return matching
     }
 
+    /// Honor peer SF_COMPRESSION from announce app_data for Resource autoCompress.
+    private func peerCompressionEnabled(for destination: TruncatedHash) -> Bool {
+        if let appData = knownPeers[destination]?.appData {
+            return LXMFAnnounce.compressionSupported(from: appData)
+        }
+        return true
+    }
+
     // MARK: - Propagation
+
+    /// Unpack inbound assembled Resources as direct LXMF messages without a packet proof.
+    ///
+    /// Python LXMF treats Resource completion as delivery for oversize direct payloads.
+    private func handleIncomingResource(_ data: Data, link: Link) async {
+        do {
+            var message = try LXMessage.unpack(from: data)
+            guard !isSeenMessage(message.messageId) else { return }
+            recordSeenMessage(message.messageId)
+            message.state = .delivered
+            for callback in deliveryCallbacks {
+                await callback(message)
+            }
+        } catch {
+            logger.warning("inbound resource LXMF unpack failed: \(error)")
+        }
+    }
 
     /// Set the propagation node to sync messages from.
     ///
