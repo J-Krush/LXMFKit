@@ -65,6 +65,11 @@ public actor LXMRouter {
     /// Discovered LXMF peers, keyed by destination hash.
     private var knownPeers: [TruncatedHash: PeerInfo] = [:]
 
+    /// Live links keyed by peer LXMF destination (inbound or outbound).
+    /// Lets us reply on the same link before the peer tears it down, even when
+    /// we have not yet received their announce / path.
+    private var linksByPeerDestination: [TruncatedHash: Link] = [:]
+
     /// Outbound message queue for retry-on-announce (PROP-05).
     private var outboundQueue: [(message: LXMessage, queuedAt: Date)] = []
 
@@ -126,6 +131,16 @@ public actor LXMRouter {
     /// Record a seen message ID (for testing).
     public func recordSeenMessageForTesting(_ messageId: Data) {
         recordSeenMessage(messageId)
+    }
+
+    /// Remember a live link for a peer (testing / reply-path helpers).
+    public func rememberLinkForTesting(_ link: Link, for destinationHash: TruncatedHash) {
+        rememberLink(link, for: destinationHash)
+    }
+
+    /// Active cached link for a peer destination (testing).
+    public func activeLinkForTesting(_ destinationHash: TruncatedHash) async -> Link? {
+        await activeLink(for: destinationHash)
     }
 
     // MARK: - Initialization
@@ -221,48 +236,57 @@ public actor LXMRouter {
 
     /// Send a message via direct delivery over a Reticulum link.
     ///
-    /// Establishes a link to the destination, encrypts the packed message with the
-    /// link's Token, and sends it as a link-addressed data packet.
+    /// Prefers an already-active link to the peer (typical after they messaged
+    /// us first). Otherwise establishes a new link, encrypts the packed message
+    /// with the link's Token, and sends it as a link-addressed data packet.
     ///
     /// - Parameter message: The message to send (state updated to .sent on success).
     public func sendDirect(_ message: inout LXMessage) async throws {
         let destHex = message.destination.data.prefix(4).hexEncodedString
         let msgIdHex = message.messageId.prefix(4).hexEncodedString
 
-        // Request path if not known
-        logger.debug("sendDirect: msg=\(msgIdHex) requesting path to \(destHex)")
-        try await transport.requestPath(to: message.destination)
+        let link: Link
+        if let existing = await activeLink(for: message.destination) {
+            link = existing
+            let linkId = await link.linkId
+            logger.info("sendDirect: msg=\(msgIdHex) reusing active link=\(linkId.data.prefix(4).hexEncodedString) -> \(destHex)")
+        } else {
+            // Request path if not known
+            logger.debug("sendDirect: msg=\(msgIdHex) requesting path to \(destHex)")
+            try await transport.requestPath(to: message.destination)
 
-        // Briefly wait for the path response (announce) so we can verify the
-        // peer's link-proof signature. We only wait 2s now because the proof
-        // handler has a "trust on first link" fallback when no announce is
-        // available — better to optimistically attempt the link than block
-        // the user behind a long timeout when the peer never sends a path
-        // response.
-        if !(await transport.routingTable.hasPath(for: message.destination)) {
-            logger.info("sendDirect: msg=\(msgIdHex) waiting briefly for announce from \(destHex)")
-            let pathDeadline = Date().addingTimeInterval(2)
-            while !(await transport.routingTable.hasPath(for: message.destination)) {
-                if Date() > pathDeadline { break }
-                try await Task.sleep(nanoseconds: 100_000_000) // 100 ms
-            }
+            // Briefly wait for the path response (announce) so we can verify the
+            // peer's link-proof signature. We only wait 2s now because the proof
+            // handler has a "trust on first link" fallback when no announce is
+            // available — better to optimistically attempt the link than block
+            // the user behind a long timeout when the peer never sends a path
+            // response.
             if !(await transport.routingTable.hasPath(for: message.destination)) {
-                logger.info("sendDirect: msg=\(msgIdHex) no announce yet, sending link request (proof will be accepted via ECDH only)")
-            } else {
-                logger.info("sendDirect: msg=\(msgIdHex) announce received, proceeding with verified link request")
+                logger.info("sendDirect: msg=\(msgIdHex) waiting briefly for announce from \(destHex)")
+                let pathDeadline = Date().addingTimeInterval(2)
+                while !(await transport.routingTable.hasPath(for: message.destination)) {
+                    if Date() > pathDeadline { break }
+                    try await Task.sleep(nanoseconds: 100_000_000) // 100 ms
+                }
+                if !(await transport.routingTable.hasPath(for: message.destination)) {
+                    logger.info("sendDirect: msg=\(msgIdHex) no announce yet, sending link request (proof will be accepted via ECDH only)")
+                } else {
+                    logger.info("sendDirect: msg=\(msgIdHex) announce received, proceeding with verified link request")
+                }
             }
-        }
 
-        // Establish link to destination and wait for handshake to complete
-        logger.debug("sendDirect: msg=\(msgIdHex) establishing link to \(destHex)")
-        let link = try await transport.establishLink(to: message.destination, identity: identity)
-        let linkId = await link.linkId
-        logger.info("sendDirect: msg=\(msgIdHex) link=\(linkId.data.prefix(4).hexEncodedString), waiting for handshake")
-        do {
-            try await link.waitForActive(timeout: 10)
-        } catch {
-            logger.warning("sendDirect: msg=\(msgIdHex) link handshake timeout/error: \(error)")
-            throw error
+            // Establish link to destination and wait for handshake to complete
+            logger.debug("sendDirect: msg=\(msgIdHex) establishing link to \(destHex)")
+            link = try await transport.establishLink(to: message.destination, identity: identity)
+            let linkId = await link.linkId
+            logger.info("sendDirect: msg=\(msgIdHex) link=\(linkId.data.prefix(4).hexEncodedString), waiting for handshake")
+            do {
+                try await link.waitForActive(timeout: 10)
+            } catch {
+                logger.warning("sendDirect: msg=\(msgIdHex) link handshake timeout/error: \(error)")
+                throw error
+            }
+            rememberLink(link, for: message.destination)
         }
         logger.info("sendDirect: msg=\(msgIdHex) link active, encrypting payload")
 
@@ -271,6 +295,7 @@ public actor LXMRouter {
         let encrypted = try await link.encrypt(packed)
 
         // Create link-addressed data packet with context .none
+        let linkId = await link.linkId
         let packet = Packet(
             header: PacketHeader(
                 headerType: .type1,
@@ -364,6 +389,7 @@ public actor LXMRouter {
             // Unpack LXMF message
             var message = try LXMessage.unpack(from: decrypted)
             logger.info("handleIncomingLinkData: link=\(linkId.data.prefix(4).hexEncodedString) decoded msg=\(message.messageId.prefix(4).hexEncodedString) src=\(message.source.data.prefix(4).hexEncodedString) content=\(message.content.count)B")
+            rememberLink(link, for: message.source)
 
             // Deduplicate
             guard !isSeenMessage(message.messageId) else {
@@ -842,6 +868,22 @@ public actor LXMRouter {
     }
 
     // MARK: - Helpers
+
+    /// Remember a live link for a peer destination; drops stale closed entries.
+    private func rememberLink(_ link: Link, for destinationHash: TruncatedHash) {
+        linksByPeerDestination[destinationHash] = link
+    }
+
+    /// Returns an active link for the peer, clearing the cache if closed.
+    private func activeLink(for destinationHash: TruncatedHash) async -> Link? {
+        guard let link = linksByPeerDestination[destinationHash] else { return nil }
+        let status = await link.status
+        guard status == .active else {
+            linksByPeerDestination.removeValue(forKey: destinationHash)
+            return nil
+        }
+        return link
+    }
 
     /// Resolve the X25519 agreement public key for a destination hash.
     ///

@@ -809,4 +809,76 @@ struct LXMRouterTests {
         #expect(count <= 10_000, "seenMessageIds should be capped at 10000")
         #expect(count > 0, "Should still have some entries")
     }
+
+    @Test("Inbound link is remembered so sendDirect can reply without a path")
+    func inboundLinkCachedForReply() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+
+        let identity = Identity()
+        let router = await LXMRouter(transport: transport, identity: identity)
+
+        let peerIdentity = Identity()
+        let peerDest = Destination(
+            identity: peerIdentity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+
+        let (initiator, responder) = try await makeActiveLinkPairForReplyCache()
+        // Responder side is our inbound link from the peer.
+        await router.rememberLinkForTesting(responder, for: peerDest.hash)
+
+        let cached = await router.activeLinkForTesting(peerDest.hash)
+        #expect(cached != nil)
+
+        let sourceDest = Destination(
+            identity: identity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+        var reply = try LXMessage.compose(
+            destination: peerDest.hash,
+            source: sourceDest.hash,
+            sourceIdentity: identity,
+            title: "Reply",
+            content: "pong",
+            fields: [:],
+            method: .direct
+        )
+        // No path/announce for peer — reply must reuse the cached inbound link.
+        try await router.sendDirect(&reply)
+        #expect(reply.state == .sent)
+
+        let sent = await mock.allSentPackets()
+        #expect(!sent.isEmpty, "Reply should send on the cached link")
+        _ = initiator // keep handshake pair alive for the send
+    }
+}
+
+/// Create a pair of links that complete the 3-packet handshake (both active).
+private func makeActiveLinkPairForReplyCache() async throws -> (Link, Link) {
+    let initiatorIdentity = Identity()
+    let responderIdentity = Identity()
+    let destHash = responderIdentity.hash
+
+    let initiatorLink = Link.initiator(to: destHash, identity: initiatorIdentity)
+    let (requestPacket, rawBytes) = try await initiatorLink.createRequest()
+    let (responderLink, proofPacket) = try Link.respondToRequest(
+        rawPacket: rawBytes,
+        packet: requestPacket,
+        responderIdentity: responderIdentity
+    )
+    let proofRaw = try proofPacket.pack()
+    try await initiatorLink.processProof(
+        rawProofPacket: proofRaw,
+        proofPacket: proofPacket,
+        peerIdentity: responderIdentity
+    )
+    let rttPacket = try await initiatorLink.createRTTPacket()
+    try await responderLink.processRTT(packet: rttPacket)
+    return (initiatorLink, responderLink)
 }
