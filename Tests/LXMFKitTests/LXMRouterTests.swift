@@ -558,14 +558,15 @@ struct LXMRouterTests {
         let pendingCount = await router.pendingReceiptCount
         #expect(pendingCount == 1, "Should have 1 pending receipt after sendOpportunistic")
 
-        // Simulate a proof packet from the receiver:
-        // The receiver signs the packet hash (truncated SHA-256 of the hashable part).
-        // We need to reconstruct what the sent packet's hash was.
-        // Use addSentPacketHash to inject a known hash for testing.
-        let fakePacketHash = Data(SHA256.hash(data: Data("test-packet-hash".utf8))).prefix(16)
-        await router.addSentPacketHash(Data(fakePacketHash), for: message.messageId)
+        // Simulate an explicit 96-byte proof (Python PacketReceipt.EXPL_LENGTH):
+        // full 32-byte packet hash + Ed25519 signature over that hash.
+        let fakePacketHash = Data(SHA256.hash(data: Data("test-packet-hash".utf8)))
+        await router.addSentPacketHash(fakePacketHash, for: message.messageId)
 
-        let proofSignature = try receiverIdentity.sign(Data(fakePacketHash))
+        let proofSignature = try receiverIdentity.sign(fakePacketHash)
+        let proofData = fakePacketHash + proofSignature
+        #expect(proofData.count == 96, "Explicit proof body must be 96 bytes")
+        let proofDest = try TruncatedHash(Data(fakePacketHash.prefix(16)))
         let proofPacket = Packet(
             header: PacketHeader(
                 headerType: .type1,
@@ -573,9 +574,9 @@ struct LXMRouterTests {
                 destinationType: .single,
                 packetType: .proof
             ),
-            destinationHash: senderDest.hash,  // Proof addressed to sender (us)
+            destinationHash: proofDest,
             context: .none,
-            data: proofSignature
+            data: proofData
         )
         await router.processDeliveryProof(proofPacket)
 
@@ -588,6 +589,65 @@ struct LXMRouterTests {
         if let delivered = await receiptCollector.first {
             #expect(delivered.state == .delivered)
         }
+    }
+
+    @Test("Inbound opportunistic message emits explicit 96-byte proof to ProofDestination")
+    func opportunisticInboundEmitsExplicitProof() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+
+        let receiverIdentity = Identity()
+        let router = await LXMRouter(transport: transport, identity: receiverIdentity)
+        let receiverDest = await router.destination
+
+        let senderIdentity = Identity()
+        let senderDest = Destination(
+            identity: senderIdentity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+
+        var message = try LXMessage.compose(
+            destination: receiverDest.hash,
+            source: senderDest.hash,
+            sourceIdentity: senderIdentity,
+            title: "Proof shape",
+            content: "explicit",
+            fields: [:],
+            method: .opportunistic
+        )
+        let packed = message.pack()
+        let bodyPlaintext = Data(packed.dropFirst(LXMFConstants.destinationLength))
+        let encrypted = try senderIdentity.encrypt(plaintext: bodyPlaintext, for: receiverIdentity)
+        let dataPacket = Packet(
+            header: PacketHeader(
+                headerType: .type1,
+                propagationType: .broadcast,
+                destinationType: .single,
+                packetType: .data
+            ),
+            destinationHash: receiverDest.hash,
+            context: .none,
+            data: encrypted
+        )
+        await mock.feedPacket(try dataPacket.pack())
+        try await Task.sleep(for: .milliseconds(400))
+
+        let sent = await mock.allSentPackets()
+        var foundExplicitProof = false
+        for raw in sent {
+            guard let packet = try? Packet.unpack(raw),
+                  packet.header.packetType == .proof else { continue }
+            #expect(packet.data.count == 96, "Proof payload must be packet_hash(32)+sig(64)")
+            #expect(packet.header.destinationType == .single)
+            // Opportunistic proofs address truncated packet hash, not the sender LXMF dest.
+            #expect(packet.destinationHash != senderDest.hash)
+            foundExplicitProof = true
+            break
+        }
+        #expect(foundExplicitProof, "Router should emit an explicit delivery proof")
     }
 
     @Test("Announce handler populates knownPeers with PeerInfo")
@@ -749,4 +809,76 @@ struct LXMRouterTests {
         #expect(count <= 10_000, "seenMessageIds should be capped at 10000")
         #expect(count > 0, "Should still have some entries")
     }
+
+    @Test("Inbound link is remembered so sendDirect can reply without a path")
+    func inboundLinkCachedForReply() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+
+        let identity = Identity()
+        let router = await LXMRouter(transport: transport, identity: identity)
+
+        let peerIdentity = Identity()
+        let peerDest = Destination(
+            identity: peerIdentity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+
+        let (initiator, responder) = try await makeActiveLinkPairForReplyCache()
+        // Responder side is our inbound link from the peer.
+        await router.rememberLinkForTesting(responder, for: peerDest.hash)
+
+        let cached = await router.activeLinkForTesting(peerDest.hash)
+        #expect(cached != nil)
+
+        let sourceDest = Destination(
+            identity: identity,
+            direction: .out,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+        var reply = try LXMessage.compose(
+            destination: peerDest.hash,
+            source: sourceDest.hash,
+            sourceIdentity: identity,
+            title: "Reply",
+            content: "pong",
+            fields: [:],
+            method: .direct
+        )
+        // No path/announce for peer — reply must reuse the cached inbound link.
+        try await router.sendDirect(&reply)
+        #expect(reply.state == .sent)
+
+        let sent = await mock.allSentPackets()
+        #expect(!sent.isEmpty, "Reply should send on the cached link")
+        _ = initiator // keep handshake pair alive for the send
+    }
+}
+
+/// Create a pair of links that complete the 3-packet handshake (both active).
+private func makeActiveLinkPairForReplyCache() async throws -> (Link, Link) {
+    let initiatorIdentity = Identity()
+    let responderIdentity = Identity()
+    let destHash = responderIdentity.hash
+
+    let initiatorLink = Link.initiator(to: destHash, identity: initiatorIdentity)
+    let (requestPacket, rawBytes) = try await initiatorLink.createRequest()
+    let (responderLink, proofPacket) = try Link.respondToRequest(
+        rawPacket: rawBytes,
+        packet: requestPacket,
+        responderIdentity: responderIdentity
+    )
+    let proofRaw = try proofPacket.pack()
+    try await initiatorLink.processProof(
+        rawProofPacket: proofRaw,
+        proofPacket: proofPacket,
+        peerIdentity: responderIdentity
+    )
+    let rttPacket = try await initiatorLink.createRTTPacket()
+    try await responderLink.processRTT(packet: rttPacket)
+    return (initiatorLink, responderLink)
 }

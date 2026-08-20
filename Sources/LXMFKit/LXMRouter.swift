@@ -65,6 +65,11 @@ public actor LXMRouter {
     /// Discovered LXMF peers, keyed by destination hash.
     private var knownPeers: [TruncatedHash: PeerInfo] = [:]
 
+    /// Live links keyed by peer LXMF destination (inbound or outbound).
+    /// Lets us reply on the same link before the peer tears it down, even when
+    /// we have not yet received their announce / path.
+    private var linksByPeerDestination: [TruncatedHash: Link] = [:]
+
     /// Outbound message queue for retry-on-announce (PROP-05).
     private var outboundQueue: [(message: LXMessage, queuedAt: Date)] = []
 
@@ -126,6 +131,16 @@ public actor LXMRouter {
     /// Record a seen message ID (for testing).
     public func recordSeenMessageForTesting(_ messageId: Data) {
         recordSeenMessage(messageId)
+    }
+
+    /// Remember a live link for a peer (testing / reply-path helpers).
+    public func rememberLinkForTesting(_ link: Link, for destinationHash: TruncatedHash) {
+        rememberLink(link, for: destinationHash)
+    }
+
+    /// Active cached link for a peer destination (testing).
+    public func activeLinkForTesting(_ destinationHash: TruncatedHash) async -> Link? {
+        await activeLink(for: destinationHash)
     }
 
     // MARK: - Initialization
@@ -221,48 +236,57 @@ public actor LXMRouter {
 
     /// Send a message via direct delivery over a Reticulum link.
     ///
-    /// Establishes a link to the destination, encrypts the packed message with the
-    /// link's Token, and sends it as a link-addressed data packet.
+    /// Prefers an already-active link to the peer (typical after they messaged
+    /// us first). Otherwise establishes a new link, encrypts the packed message
+    /// with the link's Token, and sends it as a link-addressed data packet.
     ///
     /// - Parameter message: The message to send (state updated to .sent on success).
     public func sendDirect(_ message: inout LXMessage) async throws {
         let destHex = message.destination.data.prefix(4).hexEncodedString
         let msgIdHex = message.messageId.prefix(4).hexEncodedString
 
-        // Request path if not known
-        logger.debug("sendDirect: msg=\(msgIdHex) requesting path to \(destHex)")
-        try await transport.requestPath(to: message.destination)
+        let link: Link
+        if let existing = await activeLink(for: message.destination) {
+            link = existing
+            let linkId = await link.linkId
+            logger.info("sendDirect: msg=\(msgIdHex) reusing active link=\(linkId.data.prefix(4).hexEncodedString) -> \(destHex)")
+        } else {
+            // Request path if not known
+            logger.debug("sendDirect: msg=\(msgIdHex) requesting path to \(destHex)")
+            try await transport.requestPath(to: message.destination)
 
-        // Briefly wait for the path response (announce) so we can verify the
-        // peer's link-proof signature. We only wait 2s now because the proof
-        // handler has a "trust on first link" fallback when no announce is
-        // available — better to optimistically attempt the link than block
-        // the user behind a long timeout when the peer never sends a path
-        // response.
-        if !(await transport.routingTable.hasPath(for: message.destination)) {
-            logger.info("sendDirect: msg=\(msgIdHex) waiting briefly for announce from \(destHex)")
-            let pathDeadline = Date().addingTimeInterval(2)
-            while !(await transport.routingTable.hasPath(for: message.destination)) {
-                if Date() > pathDeadline { break }
-                try await Task.sleep(nanoseconds: 100_000_000) // 100 ms
-            }
+            // Briefly wait for the path response (announce) so we can verify the
+            // peer's link-proof signature. We only wait 2s now because the proof
+            // handler has a "trust on first link" fallback when no announce is
+            // available — better to optimistically attempt the link than block
+            // the user behind a long timeout when the peer never sends a path
+            // response.
             if !(await transport.routingTable.hasPath(for: message.destination)) {
-                logger.info("sendDirect: msg=\(msgIdHex) no announce yet, sending link request (proof will be accepted via ECDH only)")
-            } else {
-                logger.info("sendDirect: msg=\(msgIdHex) announce received, proceeding with verified link request")
+                logger.info("sendDirect: msg=\(msgIdHex) waiting briefly for announce from \(destHex)")
+                let pathDeadline = Date().addingTimeInterval(2)
+                while !(await transport.routingTable.hasPath(for: message.destination)) {
+                    if Date() > pathDeadline { break }
+                    try await Task.sleep(nanoseconds: 100_000_000) // 100 ms
+                }
+                if !(await transport.routingTable.hasPath(for: message.destination)) {
+                    logger.info("sendDirect: msg=\(msgIdHex) no announce yet, sending link request (proof will be accepted via ECDH only)")
+                } else {
+                    logger.info("sendDirect: msg=\(msgIdHex) announce received, proceeding with verified link request")
+                }
             }
-        }
 
-        // Establish link to destination and wait for handshake to complete
-        logger.debug("sendDirect: msg=\(msgIdHex) establishing link to \(destHex)")
-        let link = try await transport.establishLink(to: message.destination, identity: identity)
-        let linkId = await link.linkId
-        logger.info("sendDirect: msg=\(msgIdHex) link=\(linkId.data.prefix(4).hexEncodedString), waiting for handshake")
-        do {
-            try await link.waitForActive(timeout: 10)
-        } catch {
-            logger.warning("sendDirect: msg=\(msgIdHex) link handshake timeout/error: \(error)")
-            throw error
+            // Establish link to destination and wait for handshake to complete
+            logger.debug("sendDirect: msg=\(msgIdHex) establishing link to \(destHex)")
+            link = try await transport.establishLink(to: message.destination, identity: identity)
+            let linkId = await link.linkId
+            logger.info("sendDirect: msg=\(msgIdHex) link=\(linkId.data.prefix(4).hexEncodedString), waiting for handshake")
+            do {
+                try await link.waitForActive(timeout: 10)
+            } catch {
+                logger.warning("sendDirect: msg=\(msgIdHex) link handshake timeout/error: \(error)")
+                throw error
+            }
+            rememberLink(link, for: message.destination)
         }
         logger.info("sendDirect: msg=\(msgIdHex) link active, encrypting payload")
 
@@ -271,6 +295,7 @@ public actor LXMRouter {
         let encrypted = try await link.encrypt(packed)
 
         // Create link-addressed data packet with context .none
+        let linkId = await link.linkId
         let packet = Packet(
             header: PacketHeader(
                 headerType: .type1,
@@ -285,14 +310,8 @@ public actor LXMRouter {
         logger.info("sendDirect: msg=\(msgIdHex) sending packet (\(encrypted.count) encrypted bytes) over link \(linkId.data.prefix(4).hexEncodedString)")
         try await transport.sendPacket(packet)
 
-        // Compute and store packet hash for proof matching
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        // Store the full 32-byte hash. Modern RNS link delivery proofs carry
-        // the responder's signing public key + a signature over this full hash;
-        // we need every byte to verify.
-        sentPacketHashes[message.messageId] = fullHash
+        // Store Python-compatible full packet hash for proof matching.
+        sentPacketHashes[message.messageId] = try fullPacketHash(for: packet)
 
         // Track pending receipt and update state
         pendingReceipts[message.messageId] = message
@@ -340,14 +359,8 @@ public actor LXMRouter {
         )
         try await transport.sendPacket(packet)
 
-        // Compute and store packet hash for proof matching
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        // Store the full 32-byte hash. Modern RNS link delivery proofs carry
-        // the responder's signing public key + a signature over this full hash;
-        // we need every byte to verify.
-        sentPacketHashes[message.messageId] = fullHash
+        // Store Python-compatible full packet hash for proof matching.
+        sentPacketHashes[message.messageId] = try fullPacketHash(for: packet)
 
         // Track pending receipt and update state
         pendingReceipts[message.messageId] = message
@@ -376,6 +389,7 @@ public actor LXMRouter {
             // Unpack LXMF message
             var message = try LXMessage.unpack(from: decrypted)
             logger.info("handleIncomingLinkData: link=\(linkId.data.prefix(4).hexEncodedString) decoded msg=\(message.messageId.prefix(4).hexEncodedString) src=\(message.source.data.prefix(4).hexEncodedString) content=\(message.content.count)B")
+            rememberLink(link, for: message.source)
 
             // Deduplicate
             guard !isSeenMessage(message.messageId) else {
@@ -407,8 +421,8 @@ public actor LXMRouter {
                 await callback(message)
             }
 
-            // Send delivery proof addressed to sender's LXMF destination
-            try await sendDeliveryProof(for: packet, senderHash: message.source)
+            // Link delivery: return proof on the same link (Python Link.prove_packet).
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
 
         } catch {
             logger.warning("Failed to handle incoming link data: \(error)")
@@ -501,9 +515,9 @@ public actor LXMRouter {
             await callback(deliveryMessage)
         }
 
-        // Send delivery proof addressed to sender's LXMF destination
+        // Opportunistic: prove to ProofDestination (truncated packet hash).
         do {
-            try await sendDeliveryProof(for: packet, senderHash: message.source)
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: nil)
         } catch {
             logger.warning("handleIncomingPacketData: failed to send delivery proof for msg=\(msgIdHex): \(error)")
         }
@@ -513,35 +527,88 @@ public actor LXMRouter {
 
     /// Send a delivery proof for a received message packet.
     ///
-    /// The proof is the recipient's Ed25519 signature of the packet's hashable part hash,
-    /// addressed to the sender's LXMF destination so they can match it to their pending receipt.
+    /// Matches Python RNS explicit proofs (`packet_hash(32) + signature(64)`):
+    /// - Link delivery: proof is sent back over the same link (`Link.prove_packet`).
+    /// - Opportunistic: proof is addressed to the truncated packet hash
+    ///   (`ProofDestination`) so transport hubs can reverse-route it.
     ///
     /// - Parameters:
     ///   - packet: The received data packet to prove.
     ///   - senderHash: The sender's LXMF destination hash (from `message.source`).
-    private func sendDeliveryProof(for packet: Packet, senderHash: TruncatedHash) async throws {
-        // Compute hash of the packet's hashable content
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        let packetHash = fullHash.prefix(16)  // Truncated hash: 16 bytes
+    ///   - link: Active link when the message arrived via direct delivery.
+    private func sendDeliveryProof(
+        for packet: Packet,
+        senderHash: TruncatedHash,
+        link: Link?
+    ) async throws {
+        let fullHash = try fullPacketHash(for: packet)
+        let proofSignature = try identity.sign(fullHash)
+        // Explicit proof layout expected by Sideband / MeshChat / Python RNS.
+        let proofData = fullHash + proofSignature
 
-        // Sign the packet hash as proof
-        let proofSignature = try identity.sign(Data(packetHash))
-
-        // Build proof packet addressed to the sender's LXMF destination
-        let proofPacket = Packet(
-            header: PacketHeader(
-                headerType: .type1,
-                propagationType: .broadcast,
-                destinationType: .single,
-                packetType: .proof
-            ),
-            destinationHash: senderHash,
-            context: .none,
-            data: proofSignature
-        )
+        let proofPacket: Packet
+        if let link {
+            let linkId = await link.linkId
+            logger.info(
+                "sendDeliveryProof: link=\(linkId.data.prefix(4).hexEncodedString) src=\(senderHash.data.prefix(4).hexEncodedString) explicit \(proofData.count)B"
+            )
+            proofPacket = Packet(
+                header: PacketHeader(
+                    headerType: .type1,
+                    propagationType: .broadcast,
+                    destinationType: .link,
+                    packetType: .proof
+                ),
+                destinationHash: linkId,
+                context: .none,
+                data: proofData
+            )
+        } else {
+            // Python ProofDestination.hash = packet.get_hash()[:16]
+            let proofDest = try TruncatedHash(Data(fullHash.prefix(16)))
+            logger.info(
+                "sendDeliveryProof: opportunistic proofDest=\(proofDest.data.prefix(4).hexEncodedString) src=\(senderHash.data.prefix(4).hexEncodedString) explicit \(proofData.count)B"
+            )
+            proofPacket = Packet(
+                header: PacketHeader(
+                    headerType: .type1,
+                    propagationType: .broadcast,
+                    destinationType: .single,
+                    packetType: .proof
+                ),
+                destinationHash: proofDest,
+                context: .none,
+                data: proofData
+            )
+        }
         try await transport.sendPacket(proofPacket)
+    }
+
+    /// Full SHA-256 of a packet's hashable part, matching Python `Packet.get_hash()`.
+    ///
+    /// Intentionally does **not** use `Packet.hashablePart`, which trims trailing
+    /// signalling bytes for link-request ID derivation. Delivery proofs must hash
+    /// the complete payload the way Python RNS does.
+    private func fullPacketHash(for packet: Packet) throws -> Data {
+        let raw = try packet.pack()
+        guard !raw.isEmpty else {
+            return Data(SHA256.hash(data: Data()))
+        }
+
+        let maskedFlags = raw[raw.startIndex] & 0x0F
+        let skipOffset: Int
+        switch packet.header.headerType {
+        case .type1:
+            skipOffset = 2
+        case .type2:
+            skipOffset = 2 + ReticulumConstants.truncatedHashLength
+        }
+
+        var hashable = Data([maskedFlags])
+        if raw.count > skipOffset {
+            hashable.append(raw.suffix(from: raw.startIndex + skipOffset))
+        }
+        return Data(SHA256.hash(data: hashable))
     }
 
     /// Process an incoming delivery proof for a pending message.
@@ -801,6 +868,22 @@ public actor LXMRouter {
     }
 
     // MARK: - Helpers
+
+    /// Remember a live link for a peer destination; drops stale closed entries.
+    private func rememberLink(_ link: Link, for destinationHash: TruncatedHash) {
+        linksByPeerDestination[destinationHash] = link
+    }
+
+    /// Returns an active link for the peer, clearing the cache if closed.
+    private func activeLink(for destinationHash: TruncatedHash) async -> Link? {
+        guard let link = linksByPeerDestination[destinationHash] else { return nil }
+        let status = await link.status
+        guard status == .active else {
+            linksByPeerDestination.removeValue(forKey: destinationHash)
+            return nil
+        }
+        return link
+    }
 
     /// Resolve the X25519 agreement public key for a destination hash.
     ///
