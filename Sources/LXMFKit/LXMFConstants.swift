@@ -30,6 +30,10 @@ public enum LXMFConstants: Sendable {
 
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
+
+    /// Feature flag advertised in 0.5.0+ announce app_data (`SF_COMPRESSION`).
+    /// Peers that list this value support bz2 Resource compression.
+    public static let sfCompression: UInt8 = 0x00
 }
 
 /// LXMF field type constants for the fields dictionary.
