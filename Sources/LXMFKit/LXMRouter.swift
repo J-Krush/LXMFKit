@@ -87,7 +87,10 @@ public actor LXMRouter {
     /// Maximum outbound queue size (T-06-03: bounded growth).
     private let maxQueueSize = 100
 
-    /// Whether to automatically queue failed sends for retry on announce.
+    /// Re-queue terminal-failed message ids on the next peer announce (Python default `true`).
+    ///
+    /// Matches `LXMF/LXMRouter.py` auto re-queue behaviour. Set `false` when the
+    /// host application owns retry UX.
     public var autoQueueOnFailure: Bool = true
 
     /// Set of seen message IDs for deduplication (T-04-06).
@@ -155,14 +158,19 @@ public actor LXMRouter {
     ///   - transport: The Reticulum transport to use for sending/receiving.
     ///   - identity: This node's identity for signing and decryption.
     ///   - deliveryPolicy: Retry timings. Defaults match Python `LXMRouter`.
+    ///   - autoQueueOnFailure: When true (Python default), terminal-failed
+    ///     message ids are re-queued on the next announce from that destination.
+    ///     Hosts that manage their own retry UI may set `false`.
     public init(
         transport: Transport,
         identity: Identity,
-        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS
+        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS,
+        autoQueueOnFailure: Bool = true
     ) async {
         self.transport = transport
         self.identity = identity
         self.deliveryPolicy = deliveryPolicy
+        self.autoQueueOnFailure = autoQueueOnFailure
         self.destination = Destination(
             identity: identity,
             direction: .in,
