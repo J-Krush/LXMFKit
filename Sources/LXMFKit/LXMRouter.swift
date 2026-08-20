@@ -65,6 +65,9 @@ public actor LXMRouter {
     /// Discovered LXMF peers, keyed by destination hash.
     private var knownPeers: [TruncatedHash: PeerInfo] = [:]
 
+    /// Live links keyed by peer LXMF destination (used by `preferredMethod`).
+    private var linksByPeerDestination: [TruncatedHash: Link] = [:]
+
     /// Outbound message queue for retry-on-announce (PROP-05).
     private var outboundQueue: [(message: LXMessage, queuedAt: Date)] = []
 
@@ -126,6 +129,11 @@ public actor LXMRouter {
     /// Record a seen message ID (for testing).
     public func recordSeenMessageForTesting(_ messageId: Data) {
         recordSeenMessage(messageId)
+    }
+
+    /// Remember a live link for preferredMethod / reply tests.
+    public func rememberLinkForTesting(_ link: Link, for destinationHash: TruncatedHash) {
+        linksByPeerDestination[destinationHash] = link
     }
 
     // MARK: - Initialization
@@ -361,6 +369,23 @@ public actor LXMRouter {
     /// - Parameter appData: Optional application data to include in the announce.
     public func announce(appData: Data? = nil) async throws {
         try await transport.sendAnnounce(for: destination, appData: appData)
+    }
+
+    /// Choose delivery method like Python LXMRouter:
+    /// live link → direct; else opportunistic when identity is known and payload fits;
+    /// `forceDirect` for images/files.
+    public func preferredMethod(
+        to destination: TruncatedHash,
+        packedSize: Int,
+        forceDirect: Bool = false
+    ) async -> LXDeliveryMethod {
+        if forceDirect { return .direct }
+        if await activeLink(for: destination) != nil { return .direct }
+        if packedSize > LXMFConstants.opportunisticMaxContent { return .direct }
+        if (try? await resolveRecipientIdentity(for: destination)) != nil {
+            return .opportunistic
+        }
+        return .direct
     }
 
     // MARK: - Incoming Message Handling
@@ -801,6 +826,17 @@ public actor LXMRouter {
     }
 
     // MARK: - Helpers
+
+    /// Returns an active link for the peer, clearing the cache if closed.
+    private func activeLink(for destinationHash: TruncatedHash) async -> Link? {
+        guard let link = linksByPeerDestination[destinationHash] else { return nil }
+        let status = await link.status
+        guard status == .active else {
+            linksByPeerDestination.removeValue(forKey: destinationHash)
+            return nil
+        }
+        return link
+    }
 
     /// Resolve the X25519 agreement public key for a destination hash.
     ///
