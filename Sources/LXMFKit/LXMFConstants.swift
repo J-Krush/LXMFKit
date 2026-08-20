@@ -113,5 +113,7 @@ public enum LXMessageState: UInt8, Sendable {
     case sending    = 0x03
     case sent       = 0x04
     case delivered  = 0x05
+    case rejected   = 0xFD
+    case cancelled  = 0xFE
     case failed     = 0xFF
 }

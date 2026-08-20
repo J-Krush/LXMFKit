@@ -1,5 +1,5 @@
 {
-  "originHash" : "6d61238d5ac56beabbb0ece8b4013cac29d0a2de876ba35c77f366bf04f48b3a",
+  "originHash" : "50120ce253edd7d442f43b36716761aa6fa32b94390b7efe2ff24d69c7fcf034",
   "pins" : [
     {
       "identity" : "msgpack-swift",
@@ -13,10 +13,9 @@
     {
       "identity" : "reticulumkit",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/J-Krush/ReticulumKit.git",
+      "location" : "https://github.com/OurBigAdventure/ReticulumKit.git",
       "state" : {
-        "revision" : "d718b875b6db6b8d2de987465009846cf9a017d4",
-        "version" : "0.1.0"
+        "revision" : "00cfe6416fc5785c75a8a467568f3ade9050e430"
       }
     },
     {
@@ -24,8 +23,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-log.git",
       "state" : {
-        "revision" : "5073617dac96330a486245e4c0179cb0a6fd2256",
-        "version" : "1.12.0"
+        "revision" : "3ffafb9722d5d918c614feb496c8789a3b59d222",
+        "version" : "1.15.0"
       }
     }
   ],

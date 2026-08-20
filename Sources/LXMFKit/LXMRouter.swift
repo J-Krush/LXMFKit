@@ -89,6 +89,19 @@ public actor LXMRouter {
     /// Propagation client for store-and-forward sync.
     private var propagationClient: PropagationClient?
 
+    /// Cached peer stamp costs from announces (Python `outbound_stamp_costs`).
+    private var outboundStampCosts: [TruncatedHash: (Date, Int)] = [:]
+
+    /// Inbound tickets from FIELD_TICKET (reply without stamp).
+    private var inboundTickets: [TruncatedHash: Data] = [:]
+
+    /// Outbound tickets to skip stamp generation for a peer.
+    private var outboundTickets: [TruncatedHash: Data] = [:]
+
+    /// Validate inbound stamps when present (Python default off).
+    public var enforceStamps = false
+
+
     /// Logger for router events.
     private let logger = Logger(label: "lxmfkit.router")
 
@@ -715,6 +728,9 @@ public actor LXMRouter {
         // require checking the destination name hash, which the announce result
         // already contains. For now, store all announced peers.)
         knownPeers[result.destinationHash] = peerInfo
+        if let appData = result.appData, let cost = LXMFAnnounce.stampCost(from: appData) {
+            outboundStampCosts[result.destinationHash] = (Date(), cost)
+        }
 
         // Notify announce callbacks (e.g. for contact display name updates)
         for callback in peerAnnounceCallbacks {
@@ -772,6 +788,58 @@ public actor LXMRouter {
         let matching = outboundQueue.filter { $0.message.destination == destinationHash }.map(\.message)
         outboundQueue.removeAll { $0.message.destination == destinationHash }
         return matching
+    }
+
+
+    // MARK: - Stamps / tickets
+
+    /// Remember a peer stamp cost from announce app_data.
+    public func rememberStampCost(_ cost: Int, for destination: TruncatedHash) {
+        outboundStampCosts[destination] = (Date(), cost)
+    }
+
+    /// Store an outbound ticket for a peer (skip stamp generation on replies).
+    public func setOutboundTicket(_ ticket: Data, for destination: TruncatedHash) {
+        outboundTickets[destination] = ticket
+    }
+
+    /// Generate an inbound ticket for attaching as FIELD_TICKET.
+    public func generateInboundTicket(for destination: TruncatedHash) -> Data {
+        var bytes = Data(count: 32)
+        for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }
+        inboundTickets[destination] = bytes
+        return bytes
+    }
+
+    /// Apply stamp or ticket-stamp to a message before send (Python stamp/ticket path).
+    public func applyStampIfNeeded(_ message: inout LXMessage) async throws {
+        if message.stamp != nil { return }
+        if let ticket = outboundTickets[message.destination] {
+            let stamp = LXMessage.ticketStamp(ticket: ticket, messageId: message.messageId)
+            message = try message.repacked(withStamp: stamp, sourceIdentity: identity)
+            return
+        }
+        if let cost = outboundStampCosts[message.destination]?.1, cost > 0 {
+            let stamp = await LXStamper.generateStamp(messageId: message.messageId, cost: cost)
+            if !stamp.isEmpty {
+                message = try message.repacked(withStamp: stamp, sourceIdentity: identity)
+            }
+        }
+    }
+
+    /// Validate an inbound stamp when `enforceStamps` is enabled.
+    public func validateInboundStamp(_ message: LXMessage) -> Bool {
+        guard let stamp = message.stamp else { return true }
+        let source = message.source
+        if let ticket = inboundTickets[source],
+           stamp == LXMessage.ticketStamp(ticket: ticket, messageId: message.messageId) {
+            return true
+        }
+        let cost = outboundStampCosts[source]?.1
+            ?? LXStamper.parseStampCost(from: knownPeers[source]?.appData ?? Data())
+            ?? 0
+        let valid = cost == 0 || LXStamper.validateStamp(messageId: message.messageId, stamp: stamp, cost: cost)
+        return enforceStamps ? valid : true
     }
 
     // MARK: - Propagation
