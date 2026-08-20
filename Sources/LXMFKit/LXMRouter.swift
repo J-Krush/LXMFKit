@@ -40,6 +40,9 @@ public actor LXMRouter {
         var message: LXMessage
         var attempts: Int
         var nextAttemptAt: Date
+        /// True while `establishLink` / send is awaiting. Prevents a re-entrant
+        /// `tickOutbound` from starting a second attempt on the same message.
+        var inFlight: Bool = false
     }
 
     // MARK: - Private State
@@ -835,6 +838,7 @@ public actor LXMRouter {
 
     private func tickJob(_ messageId: Data) async {
         guard var job = pendingOutbound[messageId] else { return }
+        if job.inFlight { return }
         if job.message.state == .delivered || job.message.state == .failed {
             pendingOutbound.removeValue(forKey: messageId)
             return
@@ -843,13 +847,11 @@ public actor LXMRouter {
             await failJob(messageId, job: job)
             return
         }
-        guard Date() >= job.nextAttemptAt else { return }
 
-        job.attempts += 1
-        job.message.state = .sending
+        // Mark in-flight before any await so a re-entrant tick cannot start
+        // a second establishLink / send on the same message.
+        job.inFlight = true
         pendingOutbound[messageId] = job
-        pendingReceipts[messageId] = job.message
-        await notifyReceipt(job.message)
 
         switch job.message.method {
         case .direct:
@@ -865,15 +867,28 @@ public actor LXMRouter {
             pendingOutbound.removeValue(forKey: messageId)
             return
         }
+        job.inFlight = false
         pendingOutbound[messageId] = job
         pendingReceipts[messageId] = job.message
+    }
+
+    /// Persist attempt counters and nextAttemptAt before awaits (Python single in-flight).
+    private func beginAttempt(_ job: inout OutboundJob) {
+        job.attempts += 1
+        job.inFlight = true
+        job.message.state = .sending
+        job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.deliveryRetryWait)
+        pendingOutbound[job.message.messageId] = job
+        pendingReceipts[job.message.messageId] = job.message
     }
 
     private func tickDirect(_ job: inout OutboundJob) async {
         let dest = job.message.destination
         let msgIdHex = job.message.messageId.prefix(4).hexEncodedString
-        let hasPath = await transport.routingTable.hasPath(for: dest)
+        guard Date() >= job.nextAttemptAt else { return }
+        beginAttempt(&job)
 
+        let hasPath = await transport.routingTable.hasPath(for: dest)
         if job.attempts == deliveryPolicy.maxPathlessTries + 1, hasPath {
             logger.info("outbound: msg=\(msgIdHex) dropping stale path and rediscovering")
             await transport.dropPath(dest)
@@ -885,7 +900,6 @@ public actor LXMRouter {
             logger.info("outbound: msg=\(msgIdHex) establishing link attempt \(job.attempts)/\(deliveryPolicy.maxDeliveryAttempts)")
             do {
                 try await sendDirect(&job.message)
-                job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.deliveryRetryWait)
                 await notifyReceipt(job.message)
             } catch {
                 logger.warning("outbound: msg=\(msgIdHex) establishLink/send failed: \(error)")
@@ -899,10 +913,12 @@ public actor LXMRouter {
     }
 
     private func tickOpportunistic(_ job: inout OutboundJob) async {
+        guard Date() >= job.nextAttemptAt else { return }
         let dest = job.message.destination
         let msgIdHex = job.message.messageId.prefix(4).hexEncodedString
-        let hasPath = await transport.routingTable.hasPath(for: dest)
+        beginAttempt(&job)
 
+        let hasPath = await transport.routingTable.hasPath(for: dest)
         if job.attempts == deliveryPolicy.maxPathlessTries + 1, hasPath {
             logger.info("outbound: msg=\(msgIdHex) opportunistic drop_path rediscover")
             await transport.dropPath(dest)
@@ -920,7 +936,6 @@ public actor LXMRouter {
         logger.info("outbound: msg=\(msgIdHex) opportunistic attempt \(job.attempts)/\(deliveryPolicy.maxDeliveryAttempts)")
         do {
             try await sendOpportunistic(&job.message)
-            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.deliveryRetryWait)
             await notifyReceipt(job.message)
         } catch {
             logger.warning("outbound: msg=\(msgIdHex) opportunistic send failed: \(error)")
