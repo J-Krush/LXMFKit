@@ -285,14 +285,8 @@ public actor LXMRouter {
         logger.info("sendDirect: msg=\(msgIdHex) sending packet (\(encrypted.count) encrypted bytes) over link \(linkId.data.prefix(4).hexEncodedString)")
         try await transport.sendPacket(packet)
 
-        // Compute and store packet hash for proof matching
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        // Store the full 32-byte hash. Modern RNS link delivery proofs carry
-        // the responder's signing public key + a signature over this full hash;
-        // we need every byte to verify.
-        sentPacketHashes[message.messageId] = fullHash
+        // Store Python-compatible full packet hash for proof matching.
+        sentPacketHashes[message.messageId] = try fullPacketHash(for: packet)
 
         // Track pending receipt and update state
         pendingReceipts[message.messageId] = message
@@ -340,14 +334,8 @@ public actor LXMRouter {
         )
         try await transport.sendPacket(packet)
 
-        // Compute and store packet hash for proof matching
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        // Store the full 32-byte hash. Modern RNS link delivery proofs carry
-        // the responder's signing public key + a signature over this full hash;
-        // we need every byte to verify.
-        sentPacketHashes[message.messageId] = fullHash
+        // Store Python-compatible full packet hash for proof matching.
+        sentPacketHashes[message.messageId] = try fullPacketHash(for: packet)
 
         // Track pending receipt and update state
         pendingReceipts[message.messageId] = message
@@ -377,9 +365,12 @@ public actor LXMRouter {
             var message = try LXMessage.unpack(from: decrypted)
             logger.info("handleIncomingLinkData: link=\(linkId.data.prefix(4).hexEncodedString) decoded msg=\(message.messageId.prefix(4).hexEncodedString) src=\(message.source.data.prefix(4).hexEncodedString) content=\(message.content.count)B")
 
-            // Deduplicate
-            guard !isSeenMessage(message.messageId) else {
-                logger.debug("Duplicate direct message dropped: \(message.messageId.prefix(4).hexEncodedString)")
+            // Deduplicate for app delivery, but still re-prove missed first proofs.
+            if isSeenMessage(message.messageId) {
+                logger.info(
+                    "Duplicate direct message \(message.messageId.prefix(4).hexEncodedString) on link=\(linkId.data.prefix(4).hexEncodedString) — re-sending delivery proof"
+                )
+                try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
                 return
             }
 
@@ -402,13 +393,12 @@ public actor LXMRouter {
             // Update message state
             message.state = .delivered
 
-            // Deliver to callbacks
+            // Prove before app callbacks so short-lived link peers still receive the proof.
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: link)
+
             for callback in deliveryCallbacks {
                 await callback(message)
             }
-
-            // Send delivery proof addressed to sender's LXMF destination
-            try await sendDeliveryProof(for: packet, senderHash: message.source)
 
         } catch {
             logger.warning("Failed to handle incoming link data: \(error)")
@@ -467,9 +457,14 @@ public actor LXMRouter {
         let srcHex = message.source.data.prefix(4).hexEncodedString
         logger.info("handleIncomingPacketData: decoded msg=\(msgIdHex) src=\(srcHex) -> \(dstHex) content=\(message.content.count)B")
 
-        // Deduplicate
-        guard !isSeenMessage(message.messageId) else {
-            logger.debug("Duplicate opportunistic message dropped: \(msgIdHex)")
+        // Deduplicate for app delivery, but still re-prove missed first proofs.
+        if isSeenMessage(message.messageId) {
+            logger.info("Duplicate opportunistic message \(msgIdHex) — re-sending delivery proof")
+            do {
+                try await sendDeliveryProof(for: packet, senderHash: message.source, link: nil)
+            } catch {
+                logger.warning("handleIncomingPacketData: failed to re-send proof for msg=\(msgIdHex): \(error)")
+            }
             return
         }
 
@@ -496,16 +491,15 @@ public actor LXMRouter {
         deliveryMessage.state = .delivered
         deliveryMessage.method = .opportunistic
 
-        // Deliver to callbacks
-        for callback in deliveryCallbacks {
-            await callback(deliveryMessage)
-        }
-
-        // Send delivery proof addressed to sender's LXMF destination
+        // Prove before app callbacks so reverse-routing starts immediately.
         do {
-            try await sendDeliveryProof(for: packet, senderHash: message.source)
+            try await sendDeliveryProof(for: packet, senderHash: message.source, link: nil)
         } catch {
             logger.warning("handleIncomingPacketData: failed to send delivery proof for msg=\(msgIdHex): \(error)")
+        }
+
+        for callback in deliveryCallbacks {
+            await callback(deliveryMessage)
         }
     }
 
@@ -513,35 +507,88 @@ public actor LXMRouter {
 
     /// Send a delivery proof for a received message packet.
     ///
-    /// The proof is the recipient's Ed25519 signature of the packet's hashable part hash,
-    /// addressed to the sender's LXMF destination so they can match it to their pending receipt.
+    /// Matches Python RNS explicit proofs (`packet_hash(32) + signature(64)`):
+    /// - Link delivery: proof is sent back over the same link (`Link.prove_packet`).
+    /// - Opportunistic: proof is addressed to the truncated packet hash
+    ///   (`ProofDestination`) so transport hubs can reverse-route it.
     ///
     /// - Parameters:
     ///   - packet: The received data packet to prove.
     ///   - senderHash: The sender's LXMF destination hash (from `message.source`).
-    private func sendDeliveryProof(for packet: Packet, senderHash: TruncatedHash) async throws {
-        // Compute hash of the packet's hashable content
-        let packetRaw = try packet.pack()
-        let hashable = Packet.hashablePart(raw: packetRaw, headerType: packet.header.headerType)
-        let fullHash = Data(SHA256.hash(data: hashable))
-        let packetHash = fullHash.prefix(16)  // Truncated hash: 16 bytes
+    ///   - link: Active link when the message arrived via direct delivery.
+    private func sendDeliveryProof(
+        for packet: Packet,
+        senderHash: TruncatedHash,
+        link: Link?
+    ) async throws {
+        let fullHash = try fullPacketHash(for: packet)
+        let proofSignature = try identity.sign(fullHash)
+        // Explicit proof layout expected by Sideband / MeshChat / Python RNS.
+        let proofData = fullHash + proofSignature
 
-        // Sign the packet hash as proof
-        let proofSignature = try identity.sign(Data(packetHash))
-
-        // Build proof packet addressed to the sender's LXMF destination
-        let proofPacket = Packet(
-            header: PacketHeader(
-                headerType: .type1,
-                propagationType: .broadcast,
-                destinationType: .single,
-                packetType: .proof
-            ),
-            destinationHash: senderHash,
-            context: .none,
-            data: proofSignature
-        )
+        let proofPacket: Packet
+        if let link {
+            let linkId = await link.linkId
+            logger.info(
+                "sendDeliveryProof: link=\(linkId.data.prefix(4).hexEncodedString) src=\(senderHash.data.prefix(4).hexEncodedString) explicit \(proofData.count)B"
+            )
+            proofPacket = Packet(
+                header: PacketHeader(
+                    headerType: .type1,
+                    propagationType: .broadcast,
+                    destinationType: .link,
+                    packetType: .proof
+                ),
+                destinationHash: linkId,
+                context: .none,
+                data: proofData
+            )
+        } else {
+            // Python ProofDestination.hash = packet.get_hash()[:16]
+            let proofDest = try TruncatedHash(Data(fullHash.prefix(16)))
+            logger.info(
+                "sendDeliveryProof: opportunistic proofDest=\(proofDest.data.prefix(4).hexEncodedString) src=\(senderHash.data.prefix(4).hexEncodedString) explicit \(proofData.count)B"
+            )
+            proofPacket = Packet(
+                header: PacketHeader(
+                    headerType: .type1,
+                    propagationType: .broadcast,
+                    destinationType: .single,
+                    packetType: .proof
+                ),
+                destinationHash: proofDest,
+                context: .none,
+                data: proofData
+            )
+        }
         try await transport.sendPacket(proofPacket)
+    }
+
+    /// Full SHA-256 of a packet's hashable part, matching Python `Packet.get_hash()`.
+    ///
+    /// Intentionally does **not** use `Packet.hashablePart`, which trims trailing
+    /// signalling bytes for link-request ID derivation. Delivery proofs must hash
+    /// the complete payload the way Python RNS does.
+    private func fullPacketHash(for packet: Packet) throws -> Data {
+        let raw = try packet.pack()
+        guard !raw.isEmpty else {
+            return Data(SHA256.hash(data: Data()))
+        }
+
+        let maskedFlags = raw[raw.startIndex] & 0x0F
+        let skipOffset: Int
+        switch packet.header.headerType {
+        case .type1:
+            skipOffset = 2
+        case .type2:
+            skipOffset = 2 + ReticulumConstants.truncatedHashLength
+        }
+
+        var hashable = Data([maskedFlags])
+        if raw.count > skipOffset {
+            hashable.append(raw.suffix(from: raw.startIndex + skipOffset))
+        }
+        return Data(SHA256.hash(data: hashable))
     }
 
     /// Process an incoming delivery proof for a pending message.
