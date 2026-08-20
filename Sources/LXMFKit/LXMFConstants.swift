@@ -28,6 +28,9 @@ public enum LXMFConstants: Sendable {
     /// but encrypted adds overhead. Practical limit ~295 bytes content.
     public static let opportunisticMaxContent = 295
 
+    /// SF_COMPRESSION feature id in announce app_data feature list.
+    public static let sfCompression: UInt8 = 0x00
+
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
 }

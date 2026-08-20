@@ -86,6 +86,16 @@ public actor LXMRouter {
     /// Propagation client for store-and-forward sync.
     private var propagationClient: PropagationClient?
 
+    /// Hosted propagation message store (Python `messagestore` subset).
+    private var propagationNodeStore: PropagationNodeStore?
+
+    /// Whether this node hosts a propagation store.
+    private var propagationHostingEnabled = false
+
+    /// Per-transfer delivery limit in kilobytes (Python PN app_data / defaults).
+    public var deliveryPerTransferLimitKB: Int = PropagationConstants.defaultDeliveryPerTransferKB
+
+
     /// Logger for router events.
     private let logger = Logger(label: "lxmfkit.router")
 
@@ -793,11 +803,109 @@ public actor LXMRouter {
     /// Trigger a propagation sync with the configured propagation node.
     ///
     /// - Throws: If no propagation node is configured or sync fails.
-    public func syncPropagation() async throws {
+    /// Trigger a propagation sync (`/get` list → want/have) with the configured PN.
+    public func syncPropagation(maxMessages: Int = PropagationConstants.syncAllMessages) async throws {
         guard let client = propagationClient else {
             throw LXMFError.invalidPayload("No propagation node configured")
         }
+        _ = maxMessages // retained for API parity with Python callers
         try await client.sync()
+    }
+
+
+    /// Enable hosting a propagation message store and serve `/get` link requests.
+    public func enablePropagation(storeDirectory: URL) async throws {
+        let store = try PropagationNodeStore.open(rootURL: storeDirectory)
+        try await store.loadIndex()
+        propagationNodeStore = store
+        propagationHostingEnabled = true
+        await transport.onLinkRequest { [weak self] link, pathHash, payload in
+            await self?.handlePropagationLinkRequest(link: link, pathHash: pathHash, payload: payload)
+        }
+    }
+
+    /// Announce this node as a propagation node (7-element PN app_data).
+    public func announcePropagationNode(
+        enabled: Bool = true,
+        transferLimitKB: Int? = nil,
+        syncLimitKB: Int = 256,
+        stampCost: Int = 16,
+        stampFlexibility: Int = 3,
+        peeringCost: Int = 18,
+        name: String? = nil
+    ) async throws {
+        let limit = transferLimitKB ?? deliveryPerTransferLimitKB
+        var out = Data([0x97])
+        out.append(0xC2)
+        out.append(LXMFMsgpack.float64(Date().timeIntervalSince1970))
+        out.append(enabled ? 0xC3 : 0xC2)
+        out.append(LXMFMsgpack.uint(UInt64(limit)))
+        out.append(LXMFMsgpack.uint(UInt64(syncLimitKB)))
+        out.append(LXMFMsgpack.arrayHeader(count: 3))
+        out.append(LXMFMsgpack.uint(UInt64(stampCost)))
+        out.append(LXMFMsgpack.uint(UInt64(stampFlexibility)))
+        out.append(LXMFMsgpack.uint(UInt64(peeringCost)))
+        if let name {
+            var meta = LXMFMsgpack.mapHeader(count: 1)
+            meta.append(LXMFMsgpack.uint(1))
+            meta.append(LXMFMsgpack.bin(Data(name.utf8)))
+            out.append(meta)
+        } else {
+            out.append(0x80)
+        }
+        let pnDestination = Destination(
+            identity: identity,
+            direction: .in,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.propagationAspect]
+        )
+        try await transport.sendAnnounce(for: pnDestination, appData: out)
+    }
+
+    private func handlePropagationLinkRequest(link: Link, pathHash: Data, payload: Data) async -> Data? {
+        guard propagationHostingEnabled,
+              pathHash == LinkRequestCodec.pathHash(for: PropagationConstants.messageGetPath),
+              let store = propagationNodeStore else { return nil }
+
+        guard let remote = await link.remoteIdentity else {
+            return Data([PropagationConstants.errorNoIdentity])
+        }
+        let clientDest = Destination(
+            identity: remote,
+            direction: .in,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        ).hash.data
+
+        if payload == Data([0x92, 0xC0, 0xC0]) {
+            let ids = await store.transientIds(forDestination: clientDest)
+            var out = LXMFMsgpack.arrayHeader(count: ids.count)
+            for id in ids { out.append(LXMFMsgpack.bin(id)) }
+            return out
+        }
+
+        // Best-effort want/have decode: treat as want list when first element is an array.
+        let bytes = Array(payload)
+        guard let (count, next) = LXMFMsgpack.readArrayHeader(bytes: bytes, offset: 0), count >= 1 else { return nil }
+        var pos = next
+        var wants: [Data] = []
+        if pos < bytes.count, bytes[pos] != 0xC0,
+           let (arrayCount, afterHeader) = LXMFMsgpack.readArrayHeader(bytes: bytes, offset: pos) {
+            pos = afterHeader
+            for _ in 0..<arrayCount {
+                guard let (bin, after) = LXMFMsgpack.readBinOrStr(bytes: bytes, offset: pos) else { break }
+                wants.append(bin)
+                pos = after
+            }
+        }
+        let blobs = await store.readMessages(
+            wanted: wants,
+            ownedBy: clientDest,
+            transferLimitBytes: deliveryPerTransferLimitKB * 1000
+        )
+        var out = LXMFMsgpack.arrayHeader(count: blobs.count)
+        for blob in blobs { out.append(LXMFMsgpack.bin(blob)) }
+        return out
     }
 
     // MARK: - Helpers
