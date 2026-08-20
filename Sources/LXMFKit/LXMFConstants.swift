@@ -30,6 +30,10 @@ public enum LXMFConstants: Sendable {
 
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
+
+    /// Feature flag advertised in 0.5.0+ announce app_data (`SF_COMPRESSION`).
+    /// Peers that list this value support bz2 Resource compression.
+    public static let sfCompression: UInt8 = 0x00
 }
 
 /// LXMF field type constants for the fields dictionary.
@@ -109,5 +113,7 @@ public enum LXMessageState: UInt8, Sendable {
     case sending    = 0x03
     case sent       = 0x04
     case delivered  = 0x05
+    case rejected   = 0xFD
+    case cancelled  = 0xFE
     case failed     = 0xFF
 }

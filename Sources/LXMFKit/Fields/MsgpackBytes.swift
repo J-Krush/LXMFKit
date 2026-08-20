@@ -348,6 +348,9 @@ public enum LXMFMsgpack {
         ])
     }
 
+    /// Encode msgpack `nil` (`0xC0`).
+    public static func nullValue() -> Data { Data([0xC0]) }
+
     // MARK: - Internal Helpers
 
     /// Read a big-endian unsigned integer of `width` bytes (1, 2, or 4) at `offset`.

@@ -8,7 +8,7 @@ let package = Package(
         .library(name: "LXMFKit", targets: ["LXMFKit"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/J-Krush/ReticulumKit.git", from: "0.1.0"),
+        .package(url: "https://github.com/OurBigAdventure/ReticulumKit.git", revision: "00cfe6416fc5785c75a8a467568f3ade9050e430"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
         .package(url: "https://github.com/fumoboy007/msgpack-swift.git", from: "2.0.6"),
     ],
