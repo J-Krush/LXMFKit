@@ -749,4 +749,40 @@ struct LXMRouterTests {
         #expect(count <= 10_000, "seenMessageIds should be capped at 10000")
         #expect(count > 0, "Should still have some entries")
     }
+
+    @Test("preferredMethod chooses direct without peer, opportunistic after announce")
+    func preferredMethodSelection() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+        let sender = Identity()
+        let recipient = Identity()
+        let router = await LXMRouter(transport: transport, identity: sender)
+        let recipientDest = Destination(
+            identity: recipient,
+            direction: .in,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+        let hash = recipientDest.hash
+
+        let before = await router.preferredMethod(to: hash, packedSize: 64)
+        #expect(before == .direct)
+
+        let announce = try Announce.create(destination: recipientDest)
+        await mock.feedPacket(try announce.pack())
+        try await Task.sleep(for: .milliseconds(300))
+
+        let after = await router.preferredMethod(to: hash, packedSize: 64)
+        #expect(after == .opportunistic)
+
+        let forcedDirect = await router.preferredMethod(to: hash, packedSize: 64, forceDirect: true)
+        #expect(forcedDirect == .direct)
+
+        let oversized = await router.preferredMethod(
+            to: hash,
+            packedSize: LXMFConstants.opportunisticMaxContent + 1
+        )
+        #expect(oversized == .direct)
+    }
 }
