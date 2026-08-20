@@ -377,6 +377,14 @@ public actor LXMRouter {
             var message = try LXMessage.unpack(from: decrypted)
             logger.info("handleIncomingLinkData: link=\(linkId.data.prefix(4).hexEncodedString) decoded msg=\(message.messageId.prefix(4).hexEncodedString) src=\(message.source.data.prefix(4).hexEncodedString) content=\(message.content.count)B")
 
+            // Drop unsupported Sideband telemetry-request commands rather than
+            // delivering them as normal messages (or failing the whole payload).
+            if shouldDropSidebandTelemetry(in: message) {
+                logger.debug("Ignoring Sideband telemetry-request command from \(message.source.data.prefix(4).hexEncodedString)")
+                try await sendDeliveryProof(for: packet, senderHash: message.source)
+                return
+            }
+
             // Deduplicate
             guard !isSeenMessage(message.messageId) else {
                 logger.debug("Duplicate direct message dropped: \(message.messageId.prefix(4).hexEncodedString)")
@@ -466,6 +474,16 @@ public actor LXMRouter {
         let msgIdHex = message.messageId.prefix(4).hexEncodedString
         let srcHex = message.source.data.prefix(4).hexEncodedString
         logger.info("handleIncomingPacketData: decoded msg=\(msgIdHex) src=\(srcHex) -> \(dstHex) content=\(message.content.count)B")
+
+        if shouldDropSidebandTelemetry(in: message) {
+            logger.debug("Ignoring Sideband telemetry-request command from \(srcHex)")
+            do {
+                try await sendDeliveryProof(for: packet, senderHash: message.source)
+            } catch {
+                logger.warning("handleIncomingPacketData: failed to send delivery proof for telemetry drop msg=\(msgIdHex): \(error)")
+            }
+            return
+        }
 
         // Deduplicate
         guard !isSeenMessage(message.messageId) else {
@@ -801,6 +819,12 @@ public actor LXMRouter {
     }
 
     // MARK: - Helpers
+
+    /// True when FIELD_COMMANDS contains Sideband's telemetry-request.
+    private func shouldDropSidebandTelemetry(in message: LXMessage) -> Bool {
+        guard let raw = message.fields[Int(LXFieldType.commands.rawValue)] else { return false }
+        return LXMFFieldParser.containsSidebandTelemetryRequest(in: raw)
+    }
 
     /// Resolve the X25519 agreement public key for a destination hash.
     ///

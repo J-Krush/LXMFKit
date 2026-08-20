@@ -30,6 +30,9 @@ public enum LXMFConstants: Sendable {
 
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
+
+    /// Sideband telemetry-request command key inside `FIELD_COMMANDS` maps.
+    public static let sidebandTelemetryRequest: UInt8 = 0x01
 }
 
 /// LXMF field type constants for the fields dictionary.
