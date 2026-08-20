@@ -90,6 +90,9 @@ public actor LXMRouter {
     /// Whether to automatically queue failed sends for retry on announce.
     public var autoQueueOnFailure: Bool = true
 
+    /// Optional disk-backed pending outbound (Python `storagepath` pattern).
+    private var outboundPersistence: OutboundPersistence?
+
     /// Set of seen message IDs for deduplication (T-04-06).
     private var seenMessageIds: [Data] = []
 
@@ -155,14 +158,21 @@ public actor LXMRouter {
     ///   - transport: The Reticulum transport to use for sending/receiving.
     ///   - identity: This node's identity for signing and decryption.
     ///   - deliveryPolicy: Retry timings. Defaults match Python `LXMRouter`.
+    ///   - storageDirectory: Optional directory for pending-outbound persistence helpers.
     public init(
         transport: Transport,
         identity: Identity,
-        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS
+        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS,
+        storageDirectory: URL? = nil
     ) async {
         self.transport = transport
         self.identity = identity
         self.deliveryPolicy = deliveryPolicy
+        if let storageDirectory {
+            self.outboundPersistence = try? OutboundPersistence(
+                directory: storageDirectory.appendingPathComponent("lxmf_outbound", isDirectory: true)
+            )
+        }
         self.destination = Destination(
             identity: identity,
             direction: .in,
@@ -981,6 +991,28 @@ public actor LXMRouter {
         let matching = outboundQueue.filter { $0.message.destination == destinationHash }.map(\.message)
         outboundQueue.removeAll { $0.message.destination == destinationHash }
         return matching
+    }
+
+    // MARK: - Outbound persistence helpers
+
+    /// Persist a packed outbound job for restore across launches.
+    public func persistOutbound(messageId: Data, packedWire: Data, method: LXDeliveryMethod, destinationHash: TruncatedHash) throws {
+        try outboundPersistence?.save(
+            messageId: messageId,
+            packedWire: packedWire,
+            method: method.rawValue,
+            destinationHash: destinationHash.data
+        )
+    }
+
+    /// Remove a persisted outbound record after delivery or cancel.
+    public func removePersistedOutbound(messageId: Data) {
+        outboundPersistence?.remove(messageId: messageId)
+    }
+
+    /// Load all persisted outbound records (host rehydrates into `send`).
+    public func loadPersistedOutbound() -> [StoredOutbound] {
+        outboundPersistence?.loadAll() ?? []
     }
 
     // MARK: - Propagation
