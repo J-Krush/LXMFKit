@@ -749,4 +749,58 @@ struct LXMRouterTests {
         #expect(count <= 10_000, "seenMessageIds should be capped at 10000")
         #expect(count > 0, "Should still have some entries")
     }
+
+    @Test("Identify is sent after initiator LXMF on a new link")
+    func identifyAfterInitiatorSend() async throws {
+        let transport = Transport()
+        let mock = MockLXMFInterface()
+        await transport.addInterface(mock)
+
+        let identity = Identity()
+        let router = await LXMRouter(transport: transport, identity: identity)
+
+        let peerIdentity = Identity()
+        let peerDest = Destination(
+            identity: peerIdentity,
+            direction: .in,
+            appName: LXMFConstants.appName,
+            aspects: [LXMFConstants.deliveryAspect]
+        )
+
+        // Build an ACTIVE initiator link owned by the router's identity.
+        let initiatorLink = Link.initiator(to: peerIdentity.hash, identity: identity)
+        let (requestPacket, rawBytes) = try await initiatorLink.createRequest()
+        let (responderLink, proofPacket) = try Link.respondToRequest(
+            rawPacket: rawBytes,
+            packet: requestPacket,
+            responderIdentity: peerIdentity
+        )
+        try await initiatorLink.processProof(
+            rawProofPacket: try proofPacket.pack(),
+            proofPacket: proofPacket,
+            peerIdentity: peerIdentity
+        )
+        let rttPacket = try await initiatorLink.createRTTPacket()
+        try await responderLink.processRTT(packet: rttPacket)
+        #expect(await initiatorLink.status == .active)
+        #expect(await initiatorLink.side == .initiator)
+
+        await router.identifyAfterInitiatorSendForTesting(link: initiatorLink, destination: peerDest.hash)
+
+        let identifyPackets = await mock.allSentPackets().compactMap { raw -> Packet? in
+            guard let packet = try? Packet.unpack(raw),
+                  packet.context == .linkIdentify else { return nil }
+            return packet
+        }
+        #expect(identifyPackets.count == 1, "First initiator send should emit Link.identify")
+
+        // Second call for the same dest must not re-identify.
+        await router.identifyAfterInitiatorSendForTesting(link: initiatorLink, destination: peerDest.hash)
+        let identifyPacketsAfter = await mock.allSentPackets().compactMap { raw -> Packet? in
+            guard let packet = try? Packet.unpack(raw),
+                  packet.context == .linkIdentify else { return nil }
+            return packet
+        }
+        #expect(identifyPacketsAfter.count == 1, "Identify should be sent only once per destination")
+    }
 }

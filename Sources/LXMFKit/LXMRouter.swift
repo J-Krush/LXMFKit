@@ -65,6 +65,9 @@ public actor LXMRouter {
     /// Discovered LXMF peers, keyed by destination hash.
     private var knownPeers: [TruncatedHash: PeerInfo] = [:]
 
+    /// Destinations we already sent `link.identify` on (Python backchannel).
+    private var identifiedDestinations: Set<TruncatedHash> = []
+
     /// Outbound message queue for retry-on-announce (PROP-05).
     private var outboundQueue: [(message: LXMessage, queuedAt: Date)] = []
 
@@ -298,6 +301,29 @@ public actor LXMRouter {
         pendingReceipts[message.messageId] = message
         message.state = .sent
         logger.info("sendDirect: msg=\(msgIdHex) state=sent (awaiting delivery proof)")
+
+        // After initiator LXMF on a new link, identify so the peer can map the
+        // link to our LXMF destination (Python LXMRouter backchannel).
+        await identifyAfterInitiatorSend(link: link, destination: message.destination, msgIdHex: msgIdHex)
+    }
+
+    /// Send `Link.identify` once per destination after the first initiator send.
+    private func identifyAfterInitiatorSend(link: Link, destination: TruncatedHash, msgIdHex: String) async {
+        guard await link.side == .initiator else { return }
+        guard !identifiedDestinations.contains(destination) else { return }
+        do {
+            let identifyPacket = try await link.identify(identity: identity)
+            try await transport.sendPacket(identifyPacket)
+            identifiedDestinations.insert(destination)
+            logger.info("sendDirect: msg=\(msgIdHex) backchannel identify sent")
+        } catch {
+            logger.debug("sendDirect: msg=\(msgIdHex) identify skipped: \(error)")
+        }
+    }
+
+    /// Invoke identify-after-send for tests (initiator link mapping).
+    public func identifyAfterInitiatorSendForTesting(link: Link, destination: TruncatedHash) async {
+        await identifyAfterInitiatorSend(link: link, destination: destination, msgIdHex: "test")
     }
 
     /// Send a message via opportunistic single-packet delivery.
