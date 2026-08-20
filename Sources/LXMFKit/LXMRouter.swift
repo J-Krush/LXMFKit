@@ -90,6 +90,16 @@ public actor LXMRouter {
     /// Whether to automatically queue failed sends for retry on announce.
     public var autoQueueOnFailure: Bool = true
 
+    /// When true and an outbound PN is configured, terminal direct failures retry as propagated.
+    public var tryPropagationOnFail = false
+
+    /// Outbound propagation node hash (Python `outbound_propagation_node`).
+    private var outboundPropagationNode: TruncatedHash?
+
+    /// Active link used for PN submit.
+    private var propagationLink: Link?
+
+
     /// Set of seen message IDs for deduplication (T-04-06).
     private var seenMessageIds: [Data] = []
 
@@ -158,11 +168,13 @@ public actor LXMRouter {
     public init(
         transport: Transport,
         identity: Identity,
-        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS
+        deliveryPolicy: LXMFDeliveryPolicy = .pythonRNS,
+        tryPropagationOnFail: Bool = false
     ) async {
         self.transport = transport
         self.identity = identity
         self.deliveryPolicy = deliveryPolicy
+        self.tryPropagationOnFail = tryPropagationOnFail
         self.destination = Destination(
             identity: identity,
             direction: .in,
@@ -857,7 +869,7 @@ public actor LXMRouter {
         case .opportunistic:
             await tickOpportunistic(&job)
         case .propagated:
-            await failJob(messageId, job: job)
+            await tickPropagated(&job)
             return
         }
 
@@ -929,8 +941,77 @@ public actor LXMRouter {
         }
     }
 
+
+    private func tickPropagated(_ job: inout OutboundJob) async {
+        guard let pn = outboundPropagationNode else {
+            await failJob(job.message.messageId, job: job)
+            return
+        }
+        guard Date() >= job.nextAttemptAt else { return }
+        job.attempts += 1
+        job.message.state = .sending
+        pendingOutbound[job.message.messageId] = job
+        do {
+            let link: Link
+            if let propagationLink, await propagationLink.status == .active {
+                link = propagationLink
+            } else {
+                try await transport.requestPath(to: pn)
+                link = try await transport.establishLink(to: pn, identity: identity)
+                try await link.waitForActive(timeout: 15)
+                propagationLink = link
+                let identify = try await link.identify(identity: identity)
+                try await transport.sendPacket(identify)
+            }
+            try await sendPropagated(job.message, on: link)
+            job.message.state = .sent
+            pendingReceipts[job.message.messageId] = job.message
+            await notifyReceipt(job.message)
+        } catch {
+            logger.warning("propagated send failed: \(error)")
+            job.nextAttemptAt = Date().addingTimeInterval(deliveryPolicy.deliveryRetryWait)
+        }
+    }
+
+    private func sendPropagated(_ message: LXMessage, on link: Link) async throws {
+        guard let pn = outboundPropagationNode else {
+            throw LXMFError.invalidPayload("No outbound propagation node")
+        }
+        let pnIdentity = try await resolveRecipientIdentity(for: pn)
+        let lxmfData = try message.propagationSubmitBytes(
+            propagationNodeIdentity: pnIdentity,
+            sourceIdentity: identity,
+            propagationStamp: nil
+        )
+        let envelope = message.propagationEnvelope(lxmfData: lxmfData)
+        let encrypted = try await link.encrypt(envelope)
+        let linkId = await link.linkId
+        let packet = Packet(
+            header: PacketHeader(
+                headerType: .type1,
+                propagationType: .broadcast,
+                destinationType: .link,
+                packetType: .data
+            ),
+            destinationHash: linkId,
+            context: .none,
+            data: encrypted
+        )
+        try await transport.sendPacket(packet)
+    }
+
     private func failJob(_ messageId: Data, job: OutboundJob) async {
         var message = job.message
+        if tryPropagationOnFail, outboundPropagationNode != nil, message.method != .propagated {
+            logger.info("outbound: msg=\(messageId.prefix(4).hexEncodedString) failing over to propagation")
+            message.method = .propagated
+            message.state = .outbound
+            pendingOutbound[messageId] = OutboundJob(message: message, attempts: 0, nextAttemptAt: Date())
+            pendingReceipts[messageId] = message
+            startOutboundProcessor()
+            await notifyReceipt(message)
+            return
+        }
         message.state = .failed
         pendingOutbound.removeValue(forKey: messageId)
         pendingReceipts[messageId] = message
@@ -984,6 +1065,18 @@ public actor LXMRouter {
     }
 
     // MARK: - Propagation
+
+    /// Configure outbound propagation node (Python `set_outbound_propagation_node`).
+    public func setOutboundPropagationNode(_ destinationHash: TruncatedHash?) async {
+        outboundPropagationNode = destinationHash
+        if let destinationHash {
+            await setPropagationNode(destinationHash: destinationHash)
+        } else {
+            propagationClient = nil
+            propagationLink = nil
+        }
+    }
+
 
     /// Set the propagation node to sync messages from.
     ///

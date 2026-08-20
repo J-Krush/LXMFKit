@@ -1,5 +1,5 @@
 {
-  "originHash" : "d0dcccc736a93082b2b60ec1748f6cc26a7f552783a2a5d54d7b588321f02cf5",
+  "originHash" : "dd1aa4a32968a8bce48c04e51c8f8b8f1d23051ef2e1763e0003ae2440cf7582",
   "pins" : [
     {
       "identity" : "msgpack-swift",
@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/OurBigAdventure/ReticulumKit.git",
       "state" : {
-        "revision" : "2990519e8316318efc3d235c927b7dba667e3b89"
+        "revision" : "fdb08480f004d7387ec64b948fe3893469ff3199"
       }
     },
     {

@@ -9,7 +9,7 @@ let package = Package(
     ],
     dependencies: [
         // Temporary: needs Transport.dropPath (J-Krush/ReticulumKit#4) until that PR merges.
-        .package(url: "https://github.com/OurBigAdventure/ReticulumKit.git", revision: "2990519e8316318efc3d235c927b7dba667e3b89"),
+        .package(url: "https://github.com/OurBigAdventure/ReticulumKit.git", revision: "fdb08480f004d7387ec64b948fe3893469ff3199"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
         .package(url: "https://github.com/fumoboy007/msgpack-swift.git", from: "2.0.6"),
     ],
