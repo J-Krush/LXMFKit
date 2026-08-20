@@ -373,6 +373,21 @@ public actor LXMRouter {
         message.state = .sent
     }
 
+    // MARK: - Processing interval
+
+    /// Python `PROCESSING_INTERVAL` used by the outbound tick loop.
+    public var processingInterval: TimeInterval {
+        get { deliveryPolicy.processingInterval }
+        set { deliveryPolicy.processingInterval = newValue }
+    }
+
+    /// Configure outbound processing interval (commonly 1s or 4s in Python LXMF).
+    ///
+    /// - Parameter seconds: Tick period for `pending_outbound` retries.
+    public func configureProcessingInterval(_ seconds: TimeInterval) {
+        processingInterval = max(seconds, 0.05)
+    }
+
     // MARK: - Announce
 
     /// Announce this node's LXMF destination to the network.
