@@ -186,6 +186,9 @@ public actor LXMRouter {
         await transport.onProof { [weak self] packet in
             await self?.processDeliveryProof(packet)
         }
+        await transport.onIncomingResource { [weak self] data, link in
+            await self?.handleIncomingResource(data, link: link)
+        }
     }
 
     // MARK: - Callback Registration
@@ -297,8 +300,19 @@ public actor LXMRouter {
         }
         logger.info("sendDirect: msg=\(msgIdHex) link active, encrypting payload")
 
-        // Encrypt packed message with link Token
         let packed = message.pack()
+        if packed.count > LXMFConstants.linkPacketMdu {
+            // Over-MDU payloads (images/files) use RNS Resource; PRF marks delivered.
+            logger.info("sendDirect: msg=\(msgIdHex) packed=\(packed.count)B exceeds link MDU, sending as resource")
+            try await transport.sendResource(on: link, plaintext: packed, autoCompress: false)
+            pendingOutbound.removeValue(forKey: message.messageId)
+            message.state = .delivered
+            pendingReceipts[message.messageId] = message
+            logger.info("sendDirect: msg=\(msgIdHex) resource complete (delivered)")
+            return
+        }
+
+        // Encrypt packed message with link Token
         let encrypted = try await link.encrypt(packed)
 
         // Create link-addressed data packet with context .none
@@ -984,6 +998,23 @@ public actor LXMRouter {
     }
 
     // MARK: - Propagation
+
+    /// Unpack inbound assembled Resources as direct LXMF messages without a packet proof.
+    ///
+    /// Python LXMF treats Resource completion as delivery for oversize direct payloads.
+    private func handleIncomingResource(_ data: Data, link: Link) async {
+        do {
+            var message = try LXMessage.unpack(from: data)
+            guard !isSeenMessage(message.messageId) else { return }
+            recordSeenMessage(message.messageId)
+            message.state = .delivered
+            for callback in deliveryCallbacks {
+                await callback(message)
+            }
+        } catch {
+            logger.warning("inbound resource LXMF unpack failed: \(error)")
+        }
+    }
 
     /// Set the propagation node to sync messages from.
     ///

@@ -28,6 +28,9 @@ public enum LXMFConstants: Sendable {
     /// but encrypted adds overhead. Practical limit ~295 bytes content.
     public static let opportunisticMaxContent = 295
 
+    /// Python `RNS.Link.MDU` for LXMF direct payloads (bytes).
+    public static let linkPacketMdu = 431
+
     /// Propagation aspect for propagation node announce discovery
     public static let propagationAspect = "propagation"
 }
