@@ -111,3 +111,34 @@ public enum LXMessageState: UInt8, Sendable {
     case delivered  = 0x05
     case failed     = 0xFF
 }
+
+/// Outbound retry policy matching Python `LXMRouter` (`LXMF/LXMRouter.py`).
+public struct LXMFDeliveryPolicy: Sendable {
+    /// Python `MAX_DELIVERY_ATTEMPTS`.
+    public var maxDeliveryAttempts: Int
+    /// Python `DELIVERY_RETRY_WAIT` (seconds).
+    public var deliveryRetryWait: TimeInterval
+    /// Python `PROCESSING_INTERVAL` (seconds).
+    public var processingInterval: TimeInterval
+    /// Python `PATH_REQUEST_WAIT` (seconds).
+    public var pathRequestWait: TimeInterval
+    /// Python `MAX_PATHLESS_TRIES`.
+    public var maxPathlessTries: Int
+
+    public init(
+        maxDeliveryAttempts: Int = 5,
+        deliveryRetryWait: TimeInterval = 10,
+        processingInterval: TimeInterval = 4,
+        pathRequestWait: TimeInterval = 7,
+        maxPathlessTries: Int = 1
+    ) {
+        self.maxDeliveryAttempts = maxDeliveryAttempts
+        self.deliveryRetryWait = deliveryRetryWait
+        self.processingInterval = processingInterval
+        self.pathRequestWait = pathRequestWait
+        self.maxPathlessTries = maxPathlessTries
+    }
+
+    /// Defaults from Python LXMF.
+    public static let pythonRNS = LXMFDeliveryPolicy()
+}
