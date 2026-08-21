@@ -129,6 +129,30 @@ import CryptoKit
     }
 }
 
+@Test func testLooksLikePackedWireAcceptsLXMFAndRejectsNomadResponse() throws {
+    let sender = Identity()
+    let receiver = Identity()
+    let message = try LXMessage.compose(
+        destination: receiver.hash,
+        source: sender.hash,
+        sourceIdentity: sender,
+        title: "",
+        content: "hi",
+        fields: [:],
+        method: .direct
+    )
+    #expect(LXMessage.looksLikePackedWire(message.pack()))
+
+    let page = Data("> Hello from NomadNet\n".utf8)
+    // RESPONSE envelope: fixarray(2) + bin(request_id) + bin(page) — not LXMF wire.
+    var response = Data([0x92, 0xC4, 16])
+    response.append(Data(repeating: 0xAB, count: 16))
+    response.append(contentsOf: [0xC4, UInt8(page.count)])
+    response.append(page)
+    #expect(!LXMessage.looksLikePackedWire(response))
+    #expect(!LXMessage.looksLikePackedWire(page))
+}
+
 // MARK: - Message ID Tests
 
 @Test func testMessageIdIs32Bytes() throws {

@@ -162,6 +162,21 @@ public struct LXMessage: Sendable {
 
     // MARK: - Unpack
 
+    /// Whether `data` looks like a packed LXMF message (`dest|source|sig|payload`).
+    ///
+    /// Used to demux link Resources shared with NomadNet / other apps: only
+    /// payloads with a 4–5 element msgpack array after the 96-byte header are
+    /// treated as LXMF. Link RESPONSE envelopes and Micron pages return false.
+    public static func looksLikePackedWire(_ data: Data) -> Bool {
+        guard data.count >= LXMFConstants.messageOverhead else { return false }
+        let payloadStart = data.startIndex + LXMFConstants.messageOverhead
+        let payloadBytes = [UInt8](data[payloadStart...])
+        guard let (count, _) = LXMFMsgpack.readArrayHeader(bytes: payloadBytes, offset: 0) else {
+            return false
+        }
+        return count == 4 || count == 5
+    }
+
     /// Unpack an LXMF message from wire bytes.
     ///
     /// - Parameter bytes: Raw wire bytes (minimum 96 bytes)

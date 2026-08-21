@@ -1002,7 +1002,16 @@ public actor LXMRouter {
     /// Unpack inbound assembled Resources as direct LXMF messages without a packet proof.
     ///
     /// Python LXMF treats Resource completion as delivery for oversize direct payloads.
+    /// NomadNet / linkRequest response Resources share the same link and must not be
+    /// treated as LXMF — skip payloads that are clearly not LXMF wire.
     private func handleIncomingResource(_ data: Data, link: Link) async {
+        // RESPONSE envelopes / Micron pages / other app Resources are not LXMF wire.
+        guard LXMessage.looksLikePackedWire(data) else {
+            logger.debug(
+                "Ignoring non-LXMF Resource on link (\(data.count) bytes) — likely NomadNet/page or other app data"
+            )
+            return
+        }
         do {
             var message = try LXMessage.unpack(from: data)
             guard !isSeenMessage(message.messageId) else { return }
